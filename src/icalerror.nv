@@ -81,10 +81,8 @@ impl Error for IcalError
     // The one-line message: `icalerror.message`'s sentence, the
     // refusal named with the property, component or line it was
     // about.
-    //
-    // Panics with `not implemented` until the bodies land.
     fn message(self) -> Str
-        todo("ical-nv.IcalError.message")
+        message(self)
 
 // The refusal as a sentence, ending without a full stop, suitable for
 // a log line or an error message the caller composes.
@@ -96,7 +94,33 @@ impl Error for IcalError
 //     println(icalerror.message(IcalUnsupportedVersion("1.0")))
 // ```
 pub fn message(e: IcalError) -> Str []
-    todo("ical-nv.icalerror.message")
+    match e
+        IcalMalformedLine(l, _, why)                       =>
+            "line ${l} is not a content line: ${why}"
+        IcalUnterminatedParam(l, _)                        =>
+            "line ${l} has a quoted parameter value that is never closed"
+        IcalUnbalancedComponent(expected, found)           =>
+            "expected a ${expected}, found a ${found}"
+        IcalBadValue(property, kind, text)                 =>
+            if property == ""
+                "`${text}` is not a ${kind}"
+            else
+                "${property} does not hold a ${kind}: `${text}`"
+        IcalValueKindMismatch(property, declared, allowed) =>
+            if allowed == ""
+                "${property} cannot hold a ${declared}"
+            else
+                "${property} cannot hold a ${declared}; it takes ${allowed}"
+        IcalUnknownValueType(name)                         =>
+            "`${name}` is not a value type RFC 5545 defines"
+        IcalMissingRequiredProperty(component, property)   =>
+            "the ${component} has no ${property}"
+        IcalUnsupportedVersion(version)                    =>
+            "VERSION ${version} is not the 2.0 RFC 5545 fixes"
+        IcalBothEndAndDuration(component)                  =>
+            "the ${component} carries both DTEND and DURATION, and nothing says which wins"
+        IcalEndBeforeStart(component)                      =>
+            "the ${component} ends before it starts"
 
 // A short stable identifier for the refusal: `"malformed-line"`,
 // `"bad-value"`, `"missing-required-property"` and the rest.
@@ -111,7 +135,17 @@ pub fn message(e: IcalError) -> Str []
 //     println(icalerror.code(IcalMissingRequiredProperty("VCALENDAR", "PRODID")))
 // ```
 pub fn code(e: IcalError) -> Str []
-    todo("ical-nv.icalerror.code")
+    match e
+        IcalMalformedLine(_, _, _)        => "malformed-line"
+        IcalUnterminatedParam(_, _)       => "unterminated-param"
+        IcalUnbalancedComponent(_, _)     => "unbalanced-component"
+        IcalBadValue(_, _, _)             => "bad-value"
+        IcalValueKindMismatch(_, _, _)    => "value-kind-mismatch"
+        IcalUnknownValueType(_)           => "unknown-value-type"
+        IcalMissingRequiredProperty(_, _) => "missing-required-property"
+        IcalUnsupportedVersion(_)         => "unsupported-version"
+        IcalBothEndAndDuration(_)         => "both-end-and-duration"
+        IcalEndBeforeStart(_)             => "end-before-start"
 
 // Whether the refusal stops the file being read at all.
 //
@@ -127,7 +161,17 @@ pub fn code(e: IcalError) -> Str []
 //     println("${icalerror.is_fatal(IcalUnsupportedVersion("1.0"))}")    // false
 // ```
 pub fn is_fatal(e: IcalError) -> Bool []
-    todo("ical-nv.icalerror.is_fatal")
+    match e
+        IcalMalformedLine(_, _, _)        => true
+        IcalUnterminatedParam(_, _)       => true
+        IcalUnbalancedComponent(_, _)     => true
+        IcalBadValue(_, _, _)             => false
+        IcalValueKindMismatch(_, _, _)    => false
+        IcalUnknownValueType(_)           => false
+        IcalMissingRequiredProperty(_, _) => false
+        IcalUnsupportedVersion(_)         => false
+        IcalBothEndAndDuration(_)         => false
+        IcalEndBeforeStart(_)             => false
 
 // Which logical line the refusal is on, counting unfolded lines from
 // one, or zero when it is not about a line at all.
@@ -142,4 +186,7 @@ pub fn is_fatal(e: IcalError) -> Bool []
 //     println("${icalerror.line_of(IcalMalformedLine(4, 6, "no colon"))}")   // 4
 // ```
 pub fn line_of(e: IcalError) -> Int []
-    todo("ical-nv.icalerror.line_of")
+    match e
+        IcalMalformedLine(l, _, _)  => l
+        IcalUnterminatedParam(l, _) => l
+        _                           => 0

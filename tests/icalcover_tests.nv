@@ -1,8 +1,6 @@
 // icalcover_tests.nv — the component tree, the writer, and the rest
 // of the error surface, one case each.
 //
-// RED ON PURPOSE.
-//
 // The three suites beside this one assert the DESIGN — the content
 // line, the typed value, the exclusive end.  This one exists so that
 // no public function ships without a written expectation of what it
@@ -27,7 +25,7 @@ fn test_a_property_keeps_its_text_as_well_as_its_value() [io]
 
     test.case("a raw property carries its text and is not")
     let x = icalcomp.property_raw("X-WR-CALNAME", [], "Team")
-    test.assert(x.typed == false)
+    test.assert(not x.typed)
     test.assert(icalcomp.raw_of(x) == "Team")
 
     test.case("a parameter is found by name, not by position")
@@ -115,7 +113,7 @@ fn test_the_error_surface_reports_where_and_how_badly() [io]
     test.case("only the three that stop the parse are fatal")
     test.assert(icalerror.is_fatal(IcalUnbalancedComponent("VEVENT", "VTODO")))
     test.assert(icalerror.is_fatal(IcalUnterminatedParam(2, 2)))
-    test.assert(icalerror.is_fatal(IcalBadValue("DTSTART", "DATE", "x")) == false)
+    test.assert(not icalerror.is_fatal(IcalBadValue("DTSTART", "DATE", "x")))
     test.assert(icalerror.code(IcalEndBeforeStart("VEVENT")) == "end-before-start")
     test.assert(icalerror.code(IcalValueKindMismatch("SUMMARY", "INTEGER", ""))
                 == "value-kind-mismatch")

@@ -94,7 +94,12 @@ pub struct IcalComponent
 // ```
 pub fn property(name: Str, params: [icalline.IcalParam],
                 value: icalvalue.IcalValue) -> IcalProperty []
-    todo("ical-nv.icalcomp.property")
+    IcalProperty {
+        name: str.upper(name),
+        params: params,
+        value: value,
+        raw: "",
+        typed: true }
 
 // A property that kept its text because nothing typed it.
 //
@@ -110,7 +115,12 @@ pub fn property(name: Str, params: [icalline.IcalParam],
 //     println("${p.typed}")            // false
 // ```
 pub fn property_raw(name: Str, params: [icalline.IcalParam], raw: Str) -> IcalProperty []
-    todo("ical-nv.icalcomp.property_raw")
+    IcalProperty {
+        name: str.upper(name),
+        params: params,
+        value: IcalTextVal(raw),
+        raw: raw,
+        typed: false }
 
 // A property's typed value.
 //
@@ -123,7 +133,8 @@ pub fn property_raw(name: Str, params: [icalline.IcalParam], raw: Str) -> IcalPr
 //     println(icalvalue.kind_name(icalvalue.kind_of(icalcomp.value_of(p))))
 // ```
 pub fn value_of(p: IcalProperty) -> icalvalue.IcalValue []
-    todo("ical-nv.icalcomp.value_of")
+    let v = p.value
+    v
 
 // A property's raw text, or `""` when it was not read from a file.
 //
@@ -134,7 +145,8 @@ pub fn value_of(p: IcalProperty) -> icalvalue.IcalValue []
 //     println(icalcomp.raw_of(icalcomp.property_raw("X-THING", [], "1")))   // 1
 // ```
 pub fn raw_of(p: IcalProperty) -> Str []
-    todo("ical-nv.icalcomp.raw_of")
+    let text = p.raw
+    text
 
 // The value of a property's parameter, or `None`.
 //
@@ -151,7 +163,13 @@ pub fn raw_of(p: IcalProperty) -> Str []
 //         None    => println("no TZID")
 // ```
 pub fn param_of(p: IcalProperty, name: Str) -> ?Str []
-    todo("ical-nv.icalcomp.param_of")
+    let want = str.upper(name)
+    for param in p.params
+        if param.name == want
+            if list.len(param.values) == 0
+                return None
+            return Some(param.values[0])
+    None
 
 // The zone identifier a property's `TZID` parameter names, or `""`.
 //
@@ -167,7 +185,7 @@ pub fn param_of(p: IcalProperty, name: Str) -> ?Str []
 //     println(icalcomp.tzid_of(icalcomp.property("DTSTART", [], IcalTextVal("x"))))
 // ```
 pub fn tzid_of(p: IcalProperty) -> Str []
-    todo("ical-nv.icalcomp.tzid_of")
+    param_of(p, "TZID") ?? ""
 
 // An empty component with a name.
 //
@@ -178,7 +196,7 @@ pub fn tzid_of(p: IcalProperty) -> Str []
 //     println("${icalcomp.property_count(icalcomp.component("VEVENT"))}")   // 0
 // ```
 pub fn component(name: Str) -> IcalComponent []
-    todo("ical-nv.icalcomp.component")
+    IcalComponent { name: str.upper(name), properties: [], children: [] }
 
 // The same component with one more property, appended.
 //
@@ -192,7 +210,11 @@ pub fn component(name: Str) -> IcalComponent []
 //     println("${icalcomp.property_count(c)}")     // 1
 // ```
 pub fn with_property(c: IcalComponent, p: IcalProperty) -> IcalComponent []
-    todo("ical-nv.icalcomp.with_property")
+    // The copy is what makes this "the same component with one more
+    // property" rather than an append into the caller's list.
+    var properties = list.clone(c.properties)
+    list.push(properties, p)
+    IcalComponent { name: c.name, properties: properties, children: c.children }
 
 // The same component with one more child, appended.
 //
@@ -205,7 +227,9 @@ pub fn with_property(c: IcalComponent, p: IcalProperty) -> IcalComponent []
 //     println("${list.len(icalcomp.children_named(c, "VALARM"))}")    // 1
 // ```
 pub fn with_child(c: IcalComponent, child: IcalComponent) -> IcalComponent []
-    todo("ical-nv.icalcomp.with_child")
+    var children = list.clone(c.children)
+    list.push(children, child)
+    IcalComponent { name: c.name, properties: c.properties, children: children }
 
 // The first property with a name, or `None`.
 //
@@ -224,7 +248,11 @@ pub fn with_child(c: IcalComponent, child: IcalComponent) -> IcalComponent []
 //         None    => println("this component has no UID")
 // ```
 pub fn property_named(c: IcalComponent, name: Str) -> ?IcalProperty []
-    todo("ical-nv.icalcomp.property_named")
+    let want = str.upper(name)
+    for p in c.properties
+        if p.name == want
+            return Some(p)
+    None
 
 // Every property with a name, in order.
 //
@@ -235,7 +263,12 @@ pub fn property_named(c: IcalComponent, name: Str) -> ?IcalProperty []
 //     println("${list.len(icalcomp.properties_named(icalcomp.component("VEVENT"), "ATTENDEE"))}")
 // ```
 pub fn properties_named(c: IcalComponent, name: Str) -> [IcalProperty] []
-    todo("ical-nv.icalcomp.properties_named")
+    let want = str.upper(name)
+    var out: [IcalProperty] = []
+    for p in c.properties
+        if p.name == want
+            list.push(out, p)
+    out
 
 // Every child component with a name, in order.
 //
@@ -246,7 +279,12 @@ pub fn properties_named(c: IcalComponent, name: Str) -> [IcalProperty] []
 //     println("${list.len(icalcomp.children_named(icalcomp.component("VCALENDAR"), "VEVENT"))}")
 // ```
 pub fn children_named(c: IcalComponent, name: Str) -> [IcalComponent] []
-    todo("ical-nv.icalcomp.children_named")
+    let want = str.upper(name)
+    var out: [IcalComponent] = []
+    for child in c.children
+        if child.name == want
+            list.push(out, child)
+    out
 
 // The component's name.
 //
@@ -257,7 +295,8 @@ pub fn children_named(c: IcalComponent, name: Str) -> [IcalComponent] []
 //     println(icalcomp.component_name(icalcomp.component("VTIMEZONE")))
 // ```
 pub fn component_name(c: IcalComponent) -> Str []
-    todo("ical-nv.icalcomp.component_name")
+    let name = c.name
+    name
 
 // How many properties the component holds.
 //
@@ -268,7 +307,7 @@ pub fn component_name(c: IcalComponent) -> Str []
 //     println("${icalcomp.property_count(icalcomp.component("VTODO"))}")    // 0
 // ```
 pub fn property_count(c: IcalComponent) -> Int []
-    todo("ical-nv.icalcomp.property_count")
+    list.len(c.properties)
 
 // The text of a component's TEXT-valued property, or `""`.
 //
@@ -285,4 +324,9 @@ pub fn property_count(c: IcalComponent) -> Int []
 //     println(icalcomp.text_property(icalcomp.component("VEVENT"), "SUMMARY"))
 // ```
 pub fn text_property(c: IcalComponent, name: Str) -> Str []
-    todo("ical-nv.icalcomp.text_property")
+    match property_named(c, name)
+        None    => ""
+        Some(p) =>
+            match icalvalue.text_of(value_of(p))
+                Some(t) => t
+                None    => ""

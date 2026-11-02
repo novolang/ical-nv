@@ -1,0 +1,897 @@
+// ical_edge_tests.nv — the arms the four oracle suites leave
+// unvisited.
+//
+// The suites beside this one assert the design: the content line, the
+// typed value, the exclusive end, one case per public call.  This one
+// walks the rest — every refusal, every arm of the value type, every
+// fault path — so that a line under `src/` is run rather than merely
+// written.
+
+use std.test
+use civil
+use icalcomp
+use icalerror
+use icalevent
+use icalline
+use icalparse
+use icalvalue
+use rruleset
+use span
+
+// The name of a property's default type, or `"?"` for a property this
+// package does not know.
+fn default_name(property: Str) -> Str
+    match icalvalue.default_kind(property)
+        Some(k) => icalvalue.kind_name(k)
+        None    => "?"
+
+// The first VEVENT of a calendar written here, read as an event.
+fn event_in(text: Str) -> icalevent.IcalEvent
+    let read = icalparse.parse(text)!
+    let calendars = read.calendars[:]
+    let events = icalcomp.children_named(calendars[0], "VEVENT")
+    icalevent.event_of(events[0])!
+
+// A VEVENT carrying the properties a test hands it, inside a calendar
+// that is otherwise conformant.
+fn calendar_with(properties: [icalcomp.IcalProperty],
+                 children: [icalcomp.IcalComponent]) -> icalcomp.IcalComponent
+    var event = icalcomp.component("VEVENT")
+    for p in properties
+        event = icalcomp.with_property(event, p)
+    for child in children
+        event = icalcomp.with_child(event, child)
+    icalcomp.with_child(icalparse.calendar("-//x//y//EN"), event)
+
+// Whether a read complained about something under that code.
+fn complains_with(errors: [icalerror.IcalError], want: Str) -> Bool
+    for e in errors
+        if icalerror.code(e) == want
+            return true
+    false
+
+@test
+fn test_every_refusal_reads_as_a_sentence() [io]
+    test.case("a malformed line names the line and what was wrong")
+    let malformed = IcalMalformedLine(4, 6, "a content line has no colon")
+    test.assert(str.len(malformed.message()) > 0)
+    test.assert(icalerror.message(malformed)
+                == "line 4 is not a content line: a content line has no colon")
+    test.assert(icalerror.code(malformed) == "malformed-line")
+    test.assert(icalerror.line_of(malformed) == 4)
+
+    test.case("an unterminated parameter has a line of its own")
+    let unterminated = IcalUnterminatedParam(2, 3)
+    test.assert(str.contains(icalerror.message(unterminated), "never closed"))
+    test.assert(icalerror.code(unterminated) == "unterminated-param")
+    test.assert(icalerror.line_of(unterminated) == 2)
+
+    test.case("an unbalanced component names both names")
+    test.assert(icalerror.message(IcalUnbalancedComponent("VEVENT", "VTODO"))
+                == "expected a VEVENT, found a VTODO")
+    test.assert(icalerror.code(IcalUnbalancedComponent("VEVENT", "VTODO"))
+                == "unbalanced-component")
+
+    test.case("a bad value names the property when there is one")
+    test.assert(icalerror.message(IcalBadValue("", "INTEGER", "x")) == "`x` is not a INTEGER")
+    test.assert(icalerror.message(IcalBadValue("PRIORITY", "INTEGER", "x"))
+                == "PRIORITY does not hold a INTEGER: `x`")
+    test.assert(icalerror.code(IcalBadValue("", "INTEGER", "x")) == "bad-value")
+
+    test.case("a kind mismatch names the alternatives it does take")
+    test.assert(icalerror.message(IcalValueKindMismatch("SUMMARY", "INTEGER", ""))
+                == "SUMMARY cannot hold a INTEGER")
+    test.assert(icalerror.message(IcalValueKindMismatch("DTSTART", "INTEGER", "DATE, DATE-TIME"))
+                == "DTSTART cannot hold a INTEGER; it takes DATE, DATE-TIME")
+    test.assert(icalerror.code(IcalValueKindMismatch("SUMMARY", "INTEGER", ""))
+                == "value-kind-mismatch")
+
+    test.case("an unknown value type, a version and the two event rules")
+    test.assert(icalerror.message(IcalUnknownValueType("TIMESTAMP"))
+                == "`TIMESTAMP` is not a value type RFC 5545 defines")
+    test.assert(icalerror.code(IcalUnknownValueType("TIMESTAMP")) == "unknown-value-type")
+    test.assert(icalerror.message(IcalUnsupportedVersion("1.0"))
+                == "VERSION 1.0 is not the 2.0 RFC 5545 fixes")
+    test.assert(icalerror.code(IcalUnsupportedVersion("1.0")) == "unsupported-version")
+    test.assert(str.contains(icalerror.message(IcalBothEndAndDuration("VEVENT")),
+                             "DTEND and DURATION"))
+    test.assert(str.contains(icalerror.message(IcalEndBeforeStart("VEVENT")),
+                             "ends before it starts"))
+
+    test.case("only the three line faults stop a read")
+    test.assert(not icalerror.is_fatal(IcalBadValue("", "INTEGER", "x")))
+    test.assert(not icalerror.is_fatal(IcalValueKindMismatch("SUMMARY", "INTEGER", "")))
+    test.assert(not icalerror.is_fatal(IcalUnknownValueType("TIMESTAMP")))
+    test.assert(not icalerror.is_fatal(IcalMissingRequiredProperty("VEVENT", "UID")))
+    test.assert(not icalerror.is_fatal(IcalUnsupportedVersion("1.0")))
+    test.assert(not icalerror.is_fatal(IcalBothEndAndDuration("VEVENT")))
+    test.assert(not icalerror.is_fatal(IcalEndBeforeStart("VEVENT")))
+
+    test.case("a complaint that is not about a line answers zero")
+    test.assert(icalerror.line_of(IcalUnknownValueType("TIMESTAMP")) == 0)
+
+@test
+fn test_a_valueless_parameter_and_a_value_that_is_not_text() [io]
+    test.case("a parameter with no values is found and answers None")
+    let flag = icalline.param("X-FLAG", [])
+    let p = icalcomp.property("SUMMARY", [flag], IcalTextVal("x"))
+    test.assert_none(icalcomp.param_of(p, "X-FLAG"))
+
+    test.case("a property whose value is not TEXT answers the empty string")
+    let c = icalcomp.with_property(icalcomp.component("VEVENT"),
+                                   icalcomp.property("SUMMARY", [], IcalIntegerVal(5)))
+    test.assert(icalcomp.text_property(c, "SUMMARY") == "")
+
+@test
+fn test_folding_counts_octets_and_walks_back_to_a_boundary() [io]
+    // `é` is two octets.  Seventy would put the cut for a line of
+    // width 75 between the two halves of a character, which is what
+    // the walk back is for.
+    var wide = "SUMMARY:"
+    var k = 0
+    while k < 70
+        wide = "${wide}é"
+        k += 1
+
+    test.case("a cut that lands inside a multi-byte character steps back to its first byte")
+    let folded = icalline.fold(wide, 75)
+    for line in str.split(folded, "\r\n")
+        test.assert(str.len(line) <= 75)
+    let back = icalline.unfold(folded)
+    test.assert(list.len(back) == 1)
+    test.assert(back[0] == wide)
+
+    test.case("a width below one octet still produces a fold that unfolds")
+    let tiny = icalline.fold("abcdef", 0)
+    test.assert(str.contains(tiny, "\r\n"))
+    let un = icalline.unfold(tiny)
+    test.assert(un[0] == "abcdef")
+
+@test
+fn test_a_parameters_values_are_split_and_printed() [io]
+    test.case("a comma inside a parameter value list splits it")
+    match icalline.parse_line("ATTENDEE;MEMBER=\"mailto:a@x\",\"mailto:b@x\":mailto:me@x")
+        Err(_) => test.fail("that is a content line")
+        Ok(l)  =>
+            test.assert(list.len(l.params) == 1)
+            test.assert(list.len(l.params[0].values) == 2)
+            test.assert(l.params[0].values[1] == "mailto:b@x")
+
+    test.case("a parameter written without an equals sign keeps its name and no values")
+    match icalline.parse_line("DTSTART;X-FLAG:20260105")
+        Err(_) => test.fail("that is a content line")
+        Ok(l)  =>
+            test.assert(list.len(l.params) == 1)
+            test.assert(l.params[0].name == "X-FLAG")
+            test.assert(list.len(l.params[0].values) == 0)
+            test.assert_none(icalline.param_value(l, "X-FLAG"))
+
+    test.case("and prints back as its bare name")
+    let bare = icalline.line("DTSTART", [icalline.param("X-FLAG", [])], "20260105")
+    test.assert(icalline.print_line(bare) == "DTSTART;X-FLAG:20260105")
+
+@test
+fn test_unescaping_keeps_every_escape_rfc_5545_defines() [io]
+    test.case("a backslash before a backslash is one backslash")
+    test.assert(icalline.unescape_text("a\\\\b") == "a\\b")
+
+    test.case("a backslash before a semicolon is a semicolon")
+    test.assert(icalline.unescape_text("a\\;b") == "a;b")
+
+    test.case("a backslash before a comma is a comma")
+    test.assert(icalline.unescape_text("a\\,b") == "a,b")
+
+@test
+fn test_the_value_type_names_go_both_ways() [io]
+    test.case("every type RFC 5545 defines answers its own name")
+    let names = ["BINARY", "BOOLEAN", "CAL-ADDRESS", "DATE", "DATE-TIME",
+                 "DURATION", "FLOAT", "INTEGER", "PERIOD", "RECUR",
+                 "TEXT", "TIME", "URI", "UTC-OFFSET"]
+    for name in names
+        match icalvalue.kind_named(name)
+            None    => test.fail("${name} is a value type RFC 5545 defines")
+            Some(k) => test.assert(icalvalue.kind_name(k) == name)
+
+    test.case("and every arm of the value enum answers its type")
+    let day = civil.date(2026, 1, 5)!
+    let at = civil.datetime(day, civil.midnight())
+    let period = icalvalue.period_for(at, span.hours(1))
+    test.assert(icalvalue.kind_name(icalvalue.kind_of(IcalBinaryVal("aGVsbG8="))) == "BINARY")
+    test.assert(icalvalue.kind_name(icalvalue.kind_of(IcalBooleanVal(false))) == "BOOLEAN")
+    test.assert(icalvalue.kind_name(
+        icalvalue.kind_of(IcalCalAddressVal("mailto:a@x"))) == "CAL-ADDRESS")
+    test.assert(icalvalue.kind_name(icalvalue.kind_of(IcalDateTimeVal(at, IcalUtcTime)))
+                == "DATE-TIME")
+    test.assert(icalvalue.kind_name(icalvalue.kind_of(IcalDurationVal(span.hours(1))))
+                == "DURATION")
+    test.assert(icalvalue.kind_name(icalvalue.kind_of(IcalFloatVal(2.5))) == "FLOAT")
+    test.assert(icalvalue.kind_name(icalvalue.kind_of(IcalPeriodVal(period))) == "PERIOD")
+    test.assert(icalvalue.kind_name(icalvalue.kind_of(IcalTextVal("x"))) == "TEXT")
+    test.assert(icalvalue.kind_name(
+        icalvalue.kind_of(IcalTimeVal(civil.midnight(), IcalFloatingTime))) == "TIME")
+    test.assert(icalvalue.kind_name(icalvalue.kind_of(IcalUriVal("https://x.example/a")))
+                == "URI")
+    test.assert(icalvalue.kind_name(icalvalue.kind_of(IcalUtcOffsetVal(-30))) == "UTC-OFFSET")
+
+@test
+fn test_every_property_family_has_a_default_type() [io]
+    test.case("one property from every family RFC 5545 registers")
+    test.assert(default_name("CREATED") == "DATE-TIME")
+    test.assert(default_name("RECURRENCE-ID") == "DATE-TIME")
+    test.assert(default_name("TZOFFSETFROM") == "UTC-OFFSET")
+    test.assert(default_name("TRIGGER") == "DURATION")
+    test.assert(default_name("PRIORITY") == "INTEGER")
+    test.assert(default_name("GEO") == "FLOAT")
+    test.assert(default_name("FREEBUSY") == "PERIOD")
+    test.assert(default_name("RRULE") == "RECUR")
+    test.assert(default_name("URL") == "URI")
+    test.assert(default_name("ATTENDEE") == "CAL-ADDRESS")
+    test.assert(default_name("TRANSP") == "TEXT")
+
+    test.case("a property that allows an alternative says how many")
+    test.assert(list.len(icalvalue.allowed_kinds("DTEND")) == 2)
+    test.assert(list.len(icalvalue.allowed_kinds("DUE")) == 2)
+    test.assert(list.len(icalvalue.allowed_kinds("RECURRENCE-ID")) == 2)
+    test.assert(list.len(icalvalue.allowed_kinds("EXDATE")) == 2)
+    test.assert(list.len(icalvalue.allowed_kinds("RDATE")) == 3)
+    test.assert(list.len(icalvalue.allowed_kinds("TRIGGER")) == 2)
+
+@test
+fn test_every_value_type_parses_and_prints() [io]
+    test.case("BINARY is handed on as its base64 text")
+    match icalvalue.parse_value(IcalKindBinary, "aGVsbG8=", IcalFloatingTime)
+        Err(_) => test.fail("base64 is not checked here")
+        Ok(v)  => test.assert(icalvalue.print_value(v) == "aGVsbG8=")
+
+    test.case("BOOLEAN accepts either case and prints upper case")
+    match icalvalue.parse_value(IcalKindBoolean, "false", IcalFloatingTime)
+        Err(_) => test.fail("FALSE is RFC 5545 § 3.3.2's other form")
+        Ok(v)  => test.assert(icalvalue.print_value(v) == "FALSE")
+    match icalvalue.parse_value(IcalKindBoolean, "yes", IcalFloatingTime)
+        Ok(_)  => test.fail("`yes` is not a BOOLEAN")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+
+    test.case("CAL-ADDRESS and URI are carried as written")
+    match icalvalue.parse_value(IcalKindCalAddress, "mailto:me@example", IcalFloatingTime)
+        Err(_) => test.fail("that is a CAL-ADDRESS")
+        Ok(v)  => test.assert(icalvalue.print_value(v) == "mailto:me@example")
+    match icalvalue.parse_value(IcalKindUri, "https://x.example/a", IcalFloatingTime)
+        Err(_) => test.fail("that is a URI")
+        Ok(v)  => test.assert(icalvalue.print_value(v) == "https://x.example/a")
+
+    test.case("a DATE prints back as eight digits")
+    match icalvalue.parse_value(IcalKindDate, "20260105", IcalFloatingTime)
+        Err(_) => test.fail("that is a DATE")
+        Ok(v)  => test.assert(icalvalue.print_value(v) == "20260105")
+
+    test.case("a DATE-TIME prints back with the Z when it was UTC")
+    match icalvalue.parse_value(IcalKindDateTime, "20260105T090000Z", IcalFloatingTime)
+        Err(_) => test.fail("that is a DATE-TIME")
+        Ok(v)  => test.assert(icalvalue.print_value(v) == "20260105T090000Z")
+    match icalvalue.parse_value(IcalKindDateTime, "20260105T090000",
+                                IcalZonedTime("Europe/Copenhagen"))
+        Err(_) => test.fail("that is a DATE-TIME")
+        Ok(v)  => test.assert(icalvalue.print_value(v) == "20260105T090000")
+
+    test.case("DURATION and FLOAT")
+    match icalvalue.parse_value(IcalKindDuration, "P1DT2H", IcalFloatingTime)
+        Err(_) => test.fail("that is a DURATION")
+        Ok(v)  => test.assert(icalvalue.print_value(v) == "P1DT2H")
+    match icalvalue.parse_value(IcalKindDuration, "1 day", IcalFloatingTime)
+        Ok(_)  => test.fail("an ISO 8601 duration begins with P")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+    match icalvalue.parse_value(IcalKindFloat, "2.5", IcalFloatingTime)
+        Err(_) => test.fail("that is a FLOAT")
+        Ok(v)  => test.assert(str.contains(icalvalue.print_value(v), "."))
+    match icalvalue.parse_value(IcalKindFloat, "two and a half", IcalFloatingTime)
+        Ok(_)  => test.fail("that is not a FLOAT")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+
+    test.case("an INTEGER that is not one is refused")
+    match icalvalue.parse_value(IcalKindInteger, "five", IcalFloatingTime)
+        Ok(_)  => test.fail("that is not an INTEGER")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+
+    test.case("a RECUR that does not parse is refused")
+    match icalvalue.parse_value(IcalKindRecur, "NOT A RULE", IcalFloatingTime)
+        Ok(_)  => test.fail("that is not a recurrence rule")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+
+    test.case("a TIME prints back with its own Z")
+    match icalvalue.parse_value(IcalKindTime, "090000", IcalFloatingTime)
+        Err(_) => test.fail("that is a TIME")
+        Ok(v)  =>
+            test.assert(icalvalue.print_value(v) == "090000")
+            match icalvalue.form_of(v)
+                Some(f) => test.assert(icalvalue.form_tzid(f) == "")
+                None    => test.fail("a TIME has a form")
+    match icalvalue.parse_value(IcalKindTime, "090000Z", IcalFloatingTime)
+        Err(_) => test.fail("that is the UTC form of a TIME")
+        Ok(v)  => test.assert(icalvalue.print_value(v) == "090000Z")
+    match icalvalue.parse_value(IcalKindTime, "9 in the morning", IcalFloatingTime)
+        Ok(_)  => test.fail("that is not a TIME")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+
+    test.case("a UTC-OFFSET keeps its sign")
+    match icalvalue.parse_value(IcalKindUtcOffset, "+0530", IcalFloatingTime)
+        Err(_) => test.fail("+0530 is RFC 5545 § 3.3.14's own form")
+        Ok(v)  => test.assert(icalvalue.print_value(v) == "+0530")
+
+    test.case("and every offset it cannot represent is a complaint")
+    match icalvalue.parse_value(IcalKindUtcOffset, "0530", IcalFloatingTime)
+        Ok(_)  => test.fail("an offset has a sign")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+    match icalvalue.parse_value(IcalKindUtcOffset, "+05:0", IcalFloatingTime)
+        Ok(_)  => test.fail("a colon is not a digit")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+    match icalvalue.parse_value(IcalKindUtcOffset, "05:30", IcalFloatingTime)
+        Ok(_)  => test.fail("the marker has to be a sign")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+    match icalvalue.parse_value(IcalKindUtcOffset, "+2500", IcalFloatingTime)
+        Ok(_)  => test.fail("an hour beyond 23")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+    match icalvalue.parse_value(IcalKindUtcOffset, "+0560", IcalFloatingTime)
+        Ok(_)  => test.fail("a minute beyond 59")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+    match icalvalue.parse_value(IcalKindUtcOffset, "+053001", IcalFloatingTime)
+        Ok(_)  => test.fail("seconds the representation cannot keep")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+
+    test.case("a period prints back in the form it was written in")
+    match icalvalue.parse_value(IcalKindPeriod, "20260105T090000/20260105T100000",
+                                IcalFloatingTime)
+        Err(_) => test.fail("that is a PERIOD")
+        Ok(v)  =>
+            test.assert(icalvalue.print_value(v) == "20260105T090000/20260105T100000")
+            match v
+                IcalPeriodVal(pair) => test.assert(not pair.written_as_duration)
+                _                   => test.fail("that parsed to a PERIOD")
+    match icalvalue.parse_value(IcalKindPeriod, "20260105T090000/PT1H", IcalFloatingTime)
+        Err(_) => test.fail("that is a PERIOD")
+        Ok(v)  =>
+            test.assert(icalvalue.print_value(v) == "20260105T090000/PT1H")
+            match v
+                IcalPeriodVal(each) => test.assert(each.written_as_duration)
+                _                   => test.fail("that parsed to a PERIOD")
+
+    test.case("every way a PERIOD is written wrongly is a complaint")
+    match icalvalue.parse_value(IcalKindPeriod, "20260105T090000", IcalFloatingTime)
+        Ok(_)  => test.fail("a PERIOD has two halves")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+    match icalvalue.parse_value(IcalKindPeriod, "yesterday/20260105T100000",
+                                IcalFloatingTime)
+        Ok(_)  => test.fail("that start is not an instant")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+    match icalvalue.parse_value(IcalKindPeriod, "20260105T090000/tomorrow",
+                                IcalFloatingTime)
+        Ok(_)  => test.fail("that end is neither an instant nor a duration")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+
+@test
+fn test_a_length_beyond_the_calendar_answers_the_start() [io]
+    test.case("a pair of instants is the length between them")
+    let first = civil.date(-999999999, 1, 1)!
+    let last = civil.date(999999999, 12, 31)!
+    let p = icalvalue.period_to(civil.datetime(first, civil.midnight()),
+                                civil.datetime(last, civil.midnight()))
+    test.assert(span.as_seconds(p.length) > 0)
+
+    test.case("and a length beyond the range answers the instant itself")
+    let start = civil.datetime(first, civil.midnight())
+    let far = icalvalue.period_for(start, span.days(1000000000000))
+    let answered = far.end
+    let where_it_is = answered.date
+    test.assert(where_it_is.year == -999999999)
+    test.assert(far.written_as_duration)
+
+@test
+fn test_the_parser_and_the_writer_of_this_package() [io]
+    test.case("a calendar this package builds reads back")
+    let c = icalparse.calendar("-//Example Corp//Planner 1.0//EN")
+    match icalparse.parse_strict(icalparse.print(c, icalline.fold_width()))
+        Err(_)        => test.fail("the writer produced a conformant calendar")
+        Ok(calendars) =>
+            test.assert(list.len(calendars) == 1)
+            test.assert(icalparse.version_of(calendars[0]) == "2.0")
+
+@test
+fn test_every_typed_view_refuses_the_wrong_component() [io]
+    test.case("a VTODO is not a VEVENT")
+    match icalevent.todo_of(icalcomp.component("VEVENT"))
+        Ok(_)  => test.fail("that is not a VTODO")
+        Err(e) => test.assert(icalerror.code(e) == "unbalanced-component")
+
+    test.case("a VEVENT is not a VALARM")
+    match icalevent.alarm_of(icalcomp.component("VEVENT"))
+        Ok(_)  => test.fail("that is not a VALARM")
+        Err(e) => test.assert(icalerror.code(e) == "unbalanced-component")
+
+    test.case("a VEVENT is not a VFREEBUSY")
+    match icalevent.freebusy_of(icalcomp.component("VEVENT"))
+        Ok(_)  => test.fail("that is not a VFREEBUSY")
+        Err(e) => test.assert(icalerror.code(e) == "unbalanced-component")
+
+    test.case("a VEVENT is not a VTIMEZONE")
+    match icalevent.timezone_of(icalcomp.component("VEVENT"))
+        Ok(_)  => test.fail("that is not a VTIMEZONE")
+        Err(e) => test.assert(icalerror.code(e) == "unbalanced-component")
+
+@test
+fn test_a_component_built_rather_than_read() [io]
+    test.case("a DTSTAMP that was never text prints its value")
+    let built = icalcomp.with_property(
+                    icalcomp.component("VEVENT"),
+                    icalcomp.property("DTSTAMP", [], IcalTextVal("20260101T000000Z")))
+    let e = icalevent.event_of(built)!
+    test.assert(e.dtstamp == "20260101T000000Z")
+
+    test.case("PERCENT-COMPLETE reads as an integer when it is one")
+    let complete = icalcomp.with_property(
+                       icalcomp.component("VTODO"),
+                       icalcomp.property("PERCENT-COMPLETE", [], IcalIntegerVal(40)))
+    let t = icalevent.todo_of(complete)!
+    test.assert(t.percent_complete == 40)
+
+    test.case("and as zero when it is not")
+    let odd = icalcomp.with_property(
+                  icalcomp.component("VTODO"),
+                  icalcomp.property("PERCENT-COMPLETE", [], IcalTextVal("half")))
+    let o = icalevent.todo_of(odd)!
+    test.assert(o.percent_complete == 0)
+
+@test
+fn test_an_alarms_trigger_says_which_kind_it_is() [io]
+    test.case("a TRIGGER written as an instant is absolute")
+    let absolute = icalcomp.with_property(
+                       icalcomp.component("VALARM"),
+                       icalcomp.property("TRIGGER", [], IcalDateTimeVal(
+                           civil.datetime(civil.date(2026, 1, 5)!, civil.midnight()),
+                           IcalFloatingTime)))
+    let a = icalevent.alarm_of(absolute)!
+    test.assert(not a.trigger_is_relative)
+    test.assert(not a.trigger_related_to_end)
+
+    test.case("a duration TRIGGER is relative, and RELATED=END says to what")
+    let related = icalcomp.with_property(
+                      icalcomp.component("VALARM"),
+                      icalcomp.property("TRIGGER",
+                          [icalline.param("RELATED", ["END"])],
+                          IcalDurationVal(span.minutes(-15))))
+    let r = icalevent.alarm_of(related)!
+    test.assert(r.trigger_is_relative)
+    test.assert(r.trigger_related_to_end)
+
+    test.case("a VALARM with no TRIGGER at all is relative and not related")
+    let bare = icalevent.alarm_of(icalcomp.component("VALARM"))!
+    test.assert(bare.trigger_is_relative)
+    test.assert(not bare.trigger_related_to_end)
+
+@test
+fn test_the_start_of_an_event_as_an_instant() [io]
+    test.case("a DATE start reads as midnight of that day")
+    let dated = calendar_with([icalcomp.property("DTSTART", [], IcalDateVal(
+                                   civil.date(2026, 1, 5)!))],
+                                   [])
+    let d = icalevent.event_of(icalcomp.children_named(dated, "VEVENT")[0])!
+    let set = icalevent.recurrence_of(d)!
+    let anchor = rruleset.dtstart_of(set)
+    test.assert(anchor.time.hour == 0)
+    test.assert(anchor.date.day == 5)
+
+    test.case("and a DATE-TIME start as its own wall time")
+    let timed = event_in("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\nUID:b@example\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    let ts = icalevent.recurrence_of(timed)!
+    let anchor = rruleset.dtstart_of(ts)
+    test.assert(anchor.time.hour == 9)
+
+@test
+fn test_the_end_and_the_length_of_an_event() [io]
+    test.case("a DTEND and a DURATION together are refused by both calls")
+    let both = event_in("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\nUID:a@example\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000\r\nDTEND:20260105T100000\r\nDURATION:PT2H\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    match icalevent.end_exclusive(both)
+        Ok(_)  => test.fail("nothing says which of the two wins")
+        Err(e) => test.assert(icalerror.code(e) == "both-end-and-duration")
+    match icalevent.duration_of(both)
+        Ok(_)  => test.fail("nothing says which of the two wins")
+        Err(e) => test.assert(icalerror.code(e) == "both-end-and-duration")
+
+    test.case("a DURATION alone answers both, moved in the value's own kind")
+    let timed = event_in("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\nUID:c@example\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000\r\nDURATION:PT2H\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    match icalevent.end_exclusive(timed)
+        Err(_) => test.fail("a DURATION answers the end")
+        Ok(v)  =>
+            match icalvalue.datetime_of(v)
+                Some(at) => test.assert(at.time.hour == 11)
+                None     => test.fail("the end of a timed event is an instant")
+    match icalevent.duration_of(timed)
+        Err(_) => test.fail("a DURATION answers the length")
+        Ok(d)  => test.assert(span.as_seconds(d) == 7200)
+
+    test.case("a DURATION on an all-day start moves the day and keeps it a DATE")
+    let allday = event_in("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\nUID:d@example\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20260105\r\nDURATION:P2D\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    match icalevent.end_exclusive(allday)
+        Err(_) => test.fail("a DURATION answers the end")
+        Ok(v)  =>
+            match icalvalue.date_of(v)
+                Some(d) => test.assert(d.day == 7)
+                None    => test.fail("an all-day end is a DATE")
+
+    test.case("a DURATION that runs off the end of the calendar leaves the start")
+    let last = civil.date(999999999, 12, 31)!
+    let edge = calendar_with([icalcomp.property("DTSTART", [], IcalDateVal(last)),
+                              icalcomp.property("DURATION", [],
+                                  IcalDurationVal(span.days(1)))],
+                                  [])
+    let e = icalevent.event_of(icalcomp.children_named(edge, "VEVENT")[0])!
+    match icalevent.end_exclusive(e)
+        Err(_) => test.fail("a DURATION answers the end")
+        Ok(v)  =>
+            match icalvalue.date_of(v)
+                Some(d) => test.assert(d.year == 999999999)
+                None    => test.fail("an all-day end is a DATE")
+
+    test.case("a length beyond the calendar leaves a timed end at the start")
+    let far = calendar_with([icalcomp.property("DTSTART", [], IcalDateTimeVal(
+                                 civil.datetime(civil.date(2026, 1, 5)!,
+                                                civil.midnight()),
+                                 IcalFloatingTime)),
+                             icalcomp.property("DURATION", [],
+                                 IcalDurationVal(span.days(1000000000000)))],
+                                 [])
+    let f = icalevent.event_of(icalcomp.children_named(far, "VEVENT")[0])!
+    match icalevent.end_exclusive(f)
+        Err(_) => test.fail("a DURATION answers the end")
+        Ok(v)  =>
+            match icalvalue.datetime_of(v)
+                Some(at) => test.assert(at.date.day == 5)
+                None     => test.fail("a timed end is an instant")
+
+    test.case("a DURATION property that does not hold a duration answers the start")
+    let odd = calendar_with([icalcomp.property("DTSTART", [], IcalDateTimeVal(
+                                 civil.datetime(civil.date(2026, 1, 5)!,
+                                                civil.midnight()),
+                                 IcalFloatingTime)),
+                             icalcomp.property("DURATION", [], IcalTextVal("an hour"))],
+                             [])
+    let o = icalevent.event_of(icalcomp.children_named(odd, "VEVENT")[0])!
+    match icalevent.end_exclusive(o)
+        Err(_) => test.fail("only DTEND-and-DURATION is refused")
+        Ok(v)  => test.assert(icalvalue.kind_name(icalvalue.kind_of(v)) == "DATE-TIME")
+    match icalevent.duration_of(o)
+        Err(_) => test.fail("only DTEND-and-DURATION is refused")
+        Ok(d)  => test.assert(span.as_seconds(d) == 0)
+
+    test.case("an event whose DURATION flag is set with no property reads zero")
+    let flagged = IcalEvent { uid: "", dtstamp: "", start: IcalTextVal(""),
+                              summary: "", description: "", location: "", status: "",
+                              has_end: false, has_duration: true,
+                              component: icalcomp.component("VEVENT") }
+    match icalevent.end_exclusive(flagged)
+        Err(_) => test.fail("only DTEND-and-DURATION is refused")
+        Ok(_)  => test.assert(true)
+    match icalevent.duration_of(flagged)
+        Err(_) => test.fail("only DTEND-and-DURATION is refused")
+        Ok(d)  => test.assert(span.as_seconds(d) == 0)
+
+@test
+fn test_the_default_end_when_there_is_neither() [io]
+    test.case("an all-day start with no end lasts one day")
+    let allday = event_in("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\nUID:a@example\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20260105\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    match icalevent.end_exclusive(allday)
+        Err(_) => test.fail("neither DTEND nor DURATION takes § 3.6.1's default")
+        Ok(v)  =>
+            match icalvalue.date_of(v)
+                Some(d) => test.assert(d.day == 6)
+                None    => test.fail("an all-day end is a DATE")
+
+    test.case("a day at the end of the calendar cannot be moved on")
+    let last = civil.date(999999999, 12, 31)!
+    let edge = calendar_with([icalcomp.property("DTSTART", [], IcalDateVal(last))], [])
+    let e = icalevent.event_of(icalcomp.children_named(edge, "VEVENT")[0])!
+    match icalevent.end_exclusive(e)
+        Err(_) => test.fail("the default answers the start itself")
+        Ok(v)  =>
+            match icalvalue.date_of(v)
+                Some(d) => test.assert(d.year == 999999999)
+                None    => test.fail("an all-day end is a DATE")
+
+    test.case("a timed start with no end is zero length")
+    let timed = event_in("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\nUID:b@example\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    match icalevent.end_exclusive(timed)
+        Err(_) => test.fail("the default answers the start itself")
+        Ok(v)  =>
+            match icalvalue.datetime_of(v)
+                Some(at) => test.assert(at.time.hour == 9)
+                None     => test.fail("a timed end is an instant")
+
+@test
+fn test_the_last_day_and_the_cases_that_have_none() [io]
+    test.case("an all-day event with a day before the beginning has no last day")
+    let first = civil.date(-999999999, 1, 1)!
+    let edge = calendar_with([icalcomp.property("DTSTART", [], IcalDateVal(first)),
+                              icalcomp.property("DTEND", [], IcalDateVal(first))],
+                              [])
+    let e = icalevent.event_of(icalcomp.children_named(edge, "VEVENT")[0])!
+    test.assert_none(icalevent.last_day(e))
+
+    test.case("a DTEND written as an instant gives an all-day event no last day")
+    let mixed = calendar_with([icalcomp.property("DTSTART", [], IcalDateVal(
+                                   civil.date(2026, 1, 5)!)),
+                               icalcomp.property("DTEND", [], IcalDateTimeVal(
+                                   civil.datetime(civil.date(2026, 1, 6)!,
+                                                  civil.midnight()),
+                                   IcalFloatingTime))],
+                                   [])
+    let m = icalevent.event_of(icalcomp.children_named(mixed, "VEVENT")[0])!
+    test.assert_none(icalevent.last_day(m))
+
+    test.case("a timed event does not have a last day in that sense")
+    let timed = event_in("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\nUID:b@example\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    test.assert_none(icalevent.last_day(timed))
+
+    test.case("and neither does one where the two ends disagree")
+    let both = event_in("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\nUID:c@example\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20260105\r\nDTEND;VALUE=DATE:20260106\r\nDURATION:P1D\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    test.assert_none(icalevent.last_day(both))
+
+@test
+fn test_the_series_and_the_alarms_inside_an_event() [io]
+    test.case("an RRULE, an RDATE and an EXDATE all reach the set")
+    let series = event_in("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\nUID:e@example\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20260105\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\nRDATE;VALUE=DATE:20260108,20260115\r\nEXDATE;VALUE=DATE:20260112\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    match icalevent.recurrence_of(series)
+        Err(_) => test.fail("every property here parses")
+        Ok(s)  =>
+            test.assert(rruleset.rule_count(s) == 1)
+            test.assert(list.len(s.rdates) == 2)
+            test.assert(list.len(s.exdates) == 1)
+
+    test.case("an RRULE kept as text after a refusal is parsed by this call")
+    let kept = calendar_with([icalcomp.property("DTSTART", [], IcalDateVal(
+                                  civil.date(2026, 1, 5)!)),
+                              icalcomp.property_raw("RRULE", [], "FREQ=WEEKLY;COUNT=3")],
+                              [])
+    let k = icalevent.event_of(icalcomp.children_named(kept, "VEVENT")[0])!
+    match icalevent.recurrence_of(k)
+        Err(_) => test.fail("FREQ=WEEKLY;COUNT=3 is a recurrence rule")
+        Ok(s)  => test.assert(rruleset.rule_count(s) == 1)
+
+    test.case("and an RRULE that is not one is refused, naming the property")
+    let broken = calendar_with([icalcomp.property_raw("RRULE", [], "NOT A RULE")], [])
+    let b = icalevent.event_of(icalcomp.children_named(broken, "VEVENT")[0])!
+    match icalevent.recurrence_of(b)
+        Ok(_)  => test.fail("that is not a recurrence rule")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+
+    test.case("an RDATE built rather than read is printed and read back")
+    let built = calendar_with([icalcomp.property("DTSTART", [], IcalDateVal(
+                                   civil.date(2026, 1, 5)!)),
+                               icalcomp.property("RDATE", [], IcalDateTimeVal(
+                                   civil.datetime(civil.date(2026, 1, 8)!,
+                                                  civil.midnight()),
+                                   IcalFloatingTime))],
+                                   [])
+    let e = icalevent.event_of(icalcomp.children_named(built, "VEVENT")[0])!
+    match icalevent.recurrence_of(e)
+        Err(_) => test.fail("the RDATE is a DATE-TIME")
+        Ok(s)  => test.assert(list.len(s.rdates) == 1)
+
+    test.case("an instance that overrides one occurrence says so, and a series does not")
+    let override = calendar_with([icalcomp.property("RECURRENCE-ID", [], IcalDateTimeVal(
+                                      civil.datetime(civil.date(2026, 1, 12)!,
+                                                     civil.midnight()),
+                                      IcalFloatingTime))],
+                                      [])
+    let o = icalevent.event_of(icalcomp.children_named(override, "VEVENT")[0])!
+    match icalevent.recurrence_id_of(o)
+        Some(v) => test.assert(icalvalue.kind_name(icalvalue.kind_of(v)) == "DATE-TIME")
+        None    => test.fail("this event carries a RECURRENCE-ID")
+
+    test.case("the VALARMs inside an event are read out, and one is skipped if it cannot be")
+    let alarm = icalcomp.with_property(icalcomp.component("VALARM"),
+                                       icalcomp.property("ACTION", [], IcalTextVal("DISPLAY")))
+    let withalarm = icalcomp.with_child(icalcomp.children_named(kept, "VEVENT")[0], alarm)
+    let host = icalevent.event_of(withalarm)!
+    let alarms = icalevent.alarms_of(host)
+    test.assert(list.len(alarms) == 1)
+    test.assert(alarms[0].action == "DISPLAY")
+
+    test.case("a VFREEBUSY flattens every period it carries")
+    let read = icalparse.parse("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VFREEBUSY\r\nUID:f@example\r\nDTSTAMP:20260101T000000Z\r\nFREEBUSY:20260105T090000/PT1H,20260105T130000/20260105T140000\r\nFREEBUSY:garbage\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n")!
+    let calendars = read.calendars[:]
+    let blocks = icalcomp.children_named(calendars[0], "VFREEBUSY")
+    match icalevent.freebusy_of(blocks[0])
+        Err(_) => test.fail("this block is a VFREEBUSY")
+        Ok(f)  =>
+            // Two periods, and a third FREEBUSY that holds none.
+            test.assert(list.len(f.busy) == 2)
+            test.assert(icalcomp.component_name(f.component) == "VFREEBUSY")
+
+@test
+fn test_escaping_is_a_property_of_the_property_not_of_the_line() [io]
+    test.case("a TEXT value is escaped and a structured one beside it is not")
+    let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\nUID:a@example\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20260105\r\nRDATE;VALUE=DATE:20260108,20260115\r\nSUMMARY:Tea\\, then cake; and again\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    let read = icalparse.parse(text)!
+    let cals = read.calendars[:]
+    let events = icalcomp.children_named(cals[0], "VEVENT")
+    let e = icalevent.event_of(events[0])!
+    // The summary arrives with its comma back, because a TEXT value
+    // is unescaped as it is read rather than left as it was written.
+    test.assert(e.summary == "Tea, then cake; and again")
+    let printed = icalparse.print(cals[0], icalline.fold_width())
+    // The comma in the RDATE separates two dates and stays bare ...
+    test.assert(str.contains(printed, "RDATE;VALUE=DATE:20260108,20260115"))
+    // ... and the comma and semicolon in the summary are part of the
+    // value, so they are escaped.  Escaping the whole line instead
+    // would turn the RDATE into one date nobody can read.
+    test.assert(str.contains(printed, "SUMMARY:Tea\\, then cake\\; and again"))
+
+@test
+fn test_streams_that_stop_the_parse() [io]
+    test.case("a bare LF is a line break too")
+    match icalparse.parse("BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//x//y//EN\nEND:VCALENDAR\n")
+        Err(_) => test.fail("a bare LF is a line break")
+        Ok(r)  =>
+            let cals = r.calendars[:]
+            test.assert(list.len(cals) == 1)
+            test.assert(icalparse.version_of(cals[0]) == "2.0")
+
+    test.case("two components in a row are both read")
+    let two = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\nUID:a@example\r\nDTSTAMP:20260101T000000Z\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:b@example\r\nDTSTAMP:20260101T000000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    let read = icalparse.parse(two)!
+    let cals = read.calendars[:]
+    test.assert(list.len(icalcomp.children_named(cals[0], "VEVENT")) == 2)
+
+    test.case("a content line with no colon stops the read")
+    match icalparse.parse("BEGIN:VCALENDAR\r\nNONSENSE\r\nEND:VCALENDAR\r\n")
+        Ok(_)  => test.fail("that line has no colon")
+        Err(e) => test.assert(icalerror.code(e) == "malformed-line")
+
+    test.case("a quoted parameter that is never closed stops the read")
+    match icalparse.parse("BEGIN:VCALENDAR\r\nSUMMARY;X=\"oops\r\nEND:VCALENDAR\r\n")
+        Ok(_)  => test.fail("that quote is never closed")
+        Err(e) => test.assert(icalerror.code(e) == "unterminated-param")
+
+    test.case("an END with nothing open stops the read")
+    match icalparse.parse("END:VCALENDAR\r\n")
+        Ok(_)  => test.fail("nothing is open")
+        Err(e) => test.assert(icalerror.code(e) == "unbalanced-component")
+
+    test.case("an END that names another component stops the read")
+    match icalparse.parse("BEGIN:VCALENDAR\r\nEND:VEVENT\r\n")
+        Ok(_)  => test.fail("that is not the component that is open")
+        Err(e) => test.assert(icalerror.code(e) == "unbalanced-component")
+
+    test.case("a property outside any component stops the read")
+    match icalparse.parse("SUMMARY:x\r\n")
+        Ok(_)  => test.fail("a property belongs inside a component")
+        Err(e) => test.assert(icalerror.code(e) == "malformed-line")
+
+    test.case("a stream that ends inside a component stops the read")
+    match icalparse.parse("BEGIN:VCALENDAR\r\n")
+        Ok(_)  => test.fail("that component is never closed")
+        Err(e) => test.assert(icalerror.code(e) == "unbalanced-component")
+
+    test.case("and a strict read answers the same refusal")
+    match icalparse.parse_strict("BEGIN:VCALENDAR\r\n")
+        Ok(_)  => test.fail("that component is never closed")
+        Err(e) => test.assert(icalerror.code(e) == "unbalanced-component")
+
+@test
+fn test_a_stream_full_of_faults_still_reads() [io]
+    test.case("a VERSION, a VALARM and a component nothing knows")
+    let text = "BEGIN:VCALENDAR\r\nVERSION:1.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\nUID:a@example\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:notatime\r\nDURATION:notaduration\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:b@example\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:notatime\r\nDTEND:20260105T100000\r\nEND:VEVENT\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/Copenhagen\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:19700329T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\nBEGIN:VROGUE\r\nX-A:1\r\nEND:VROGUE\r\nEND:VCALENDAR\r\n"
+    let read = icalparse.parse(text)!
+    let cals = read.calendars[:]
+    let complaints = read.complaints[:]
+    // The VERSION is a complaint and not a refusal.
+    test.assert(icalparse.version_of(cals[0]) == "1.0")
+    test.assert(complains_with(complaints, "unsupported-version"))
+    // The VALARM has an ACTION and no TRIGGER.
+    test.assert(complains_with(complaints, "missing-required-property"))
+    // The DTSTART and the DURATION that could not be typed, and the
+    // DTEND that could: all kept, none of them a refusal.
+    test.assert(complains_with(complaints, "bad-value"))
+
+@test
+fn test_how_the_writer_types_and_keeps_properties() [io]
+    test.case("a property nothing defines is kept as its text")
+    let unknown = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nX-EMPTY:\r\nX-THING:kept\r\nEND:VCALENDAR\r\n"
+    let read = icalparse.parse(unknown)!
+    let cals = read.calendars[:]
+    test.assert(list.len(read.complaints[:]) == 0)
+    let text = icalparse.print(cals[0], icalline.fold_width())
+    test.assert(str.contains(text, "X-EMPTY:\r\n"))
+    test.assert(str.contains(text, "X-THING:kept\r\n"))
+
+    test.case("a calendar with a component inside prints the component too")
+    let printed = icalparse.print(calendar_with([], []), icalline.fold_width())
+    test.assert(str.contains(printed, "BEGIN:VEVENT\r\n"))
+    test.assert(str.contains(printed, "END:VEVENT\r\n"))
+
+    test.case("a VALUE the specification does not define is a complaint")
+    let nonsense = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nDTSTAMP;VALUE=NONSENSE:20260101T000000Z\r\nEND:VCALENDAR\r\n"
+    let bad = icalparse.parse(nonsense)!
+    test.assert(complains_with(bad.complaints[:], "unknown-value-type"))
+
+    test.case("a VALUE the property does not allow is a complaint too")
+    let mismatch = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\nUID:a@example\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=PERIOD:20260105T090000/20260105T100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    let wrong = icalparse.parse(mismatch)!
+    test.assert(complains_with(wrong.complaints[:], "value-kind-mismatch"))
+
+    test.case("a VALUE on a property that allows no alternative is taken as written")
+    let any = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nSUMMARY;VALUE=INTEGER:7\r\nEND:VCALENDAR\r\n"
+    let odd = icalparse.parse(any)!
+    test.assert(list.len(odd.complaints[:]) == 0)
+
+    test.case("a date-time read with a TZID keeps the zone it named")
+    let zoned = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\nUID:a@example\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;TZID=Europe/Copenhagen:20260105T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    let z = icalparse.parse(zoned)!
+    let zcals = z.calendars[:]
+    let events = icalcomp.children_named(zcals[0], "VEVENT")
+    let e = icalevent.event_of(events[0])!
+    let set = icalevent.recurrence_of(e)!
+    let anchor = rruleset.dtstart_of(set)
+    test.assert(anchor.time.hour == 9)
+    test.assert(str.contains(icalparse.print(zcals[0], icalline.fold_width()),
+                             "TZID=Europe/Copenhagen"))
+
+    test.case("an RRULE read as a rule prints as the rule it is")
+    let rule = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\nUID:a@example\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    let r = icalparse.parse(rule)!
+    let rcals = r.calendars[:]
+    let rtext = icalparse.print(rcals[0], icalline.fold_width())
+    test.assert(str.contains(rtext, "RRULE:FREQ=WEEKLY"))
+    test.assert(str.contains(rtext, "COUNT=3"))
+
+@test
+fn test_the_text_families_and_the_days_that_do_not_exist() [io]
+    test.case("the two TEXT families the other suites never look up")
+    let names: [Str] = ["CATEGORIES", "CLASS", "COMMENT", "DESCRIPTION",
+                        "TZID", "TZNAME", "ACTION", "REQUEST-STATUS"]
+    for name in names
+        match icalvalue.default_kind(name)
+            Some(k) => test.assert(icalvalue.kind_name(k) == "TEXT")
+            None    => test.fail("that property is TEXT")
+
+    test.case("a day that never existed is not a DATE")
+    match icalvalue.parse_value(icalvalue.IcalKindDate, "20260230", IcalFloatingTime)
+        Ok(_)  => test.fail("February has no 30th")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+
+    test.case("an hour that never existed is not a TIME")
+    match icalvalue.parse_value(icalvalue.IcalKindTime, "250000", IcalFloatingTime)
+        Ok(_)  => test.fail("a day has twenty-four hours")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+
+    test.case("nor is an instant built from either of them")
+    match icalvalue.parse_value(icalvalue.IcalKindDateTime, "20260230T090000", IcalFloatingTime)
+        Ok(_)  => test.fail("February has no 30th")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+    match icalvalue.parse_value(icalvalue.IcalKindDateTime, "20260105T250000", IcalFloatingTime)
+        Ok(_)  => test.fail("a day has twenty-four hours")
+        Err(e) => test.assert(icalerror.code(e) == "bad-value")
+
+@test
+fn test_recurrence_dates_and_periods_that_are_not_what_they_claim() [io]
+    test.case("an RDATE the reader could not type adds nothing to the series")
+    let odd = calendar_with([icalcomp.property("DTSTART", [],
+                                  IcalDateVal(civil.date(2026, 1, 5)!)),
+                             icalcomp.property_raw("RDATE", [], "not a date")],
+                             [])
+    let e = icalevent.event_of(icalcomp.children_named(odd, "VEVENT")[0])!
+    match icalevent.recurrence_of(e)
+        Err(_) => test.fail("an RDATE that was not typed is not a refusal")
+        Ok(s)  => test.assert(list.len(s.rdates) == 0)
+
+    test.case("a FREEBUSY built rather than read is printed and read back")
+    let day = civil.date(2026, 1, 5)!
+    let start = civil.datetime(day, civil.midnight())
+    let ten = civil.time_of(10, 0, 0, 0)!
+    let block = icalcomp.with_property(
+                    icalcomp.component("VFREEBUSY"),
+                    icalcomp.property("FREEBUSY", [],
+                        icalvalue.IcalPeriodVal(icalvalue.period_to(start, civil.datetime(day, ten)))))
+    let f = icalevent.freebusy_of(block)!
+    let busy = f.busy[:]
+    let first = busy[0]
+    test.assert(list.len(busy) == 1)
+    test.assert(span.as_seconds(first.length) == 36000)

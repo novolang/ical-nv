@@ -1,9 +1,6 @@
 // icalline_tests.nv — folding, unfolding, escaping, and splitting a
 // content line into its three parts.
 //
-// RED ON PURPOSE: every assertion reaches `not implemented:
-// ical-nv.<module>.<fn>`.
-//
 // The vectors are RFC 5545 § 3.1's own folding example and § 3.3.11's
 // escaping rules.
 

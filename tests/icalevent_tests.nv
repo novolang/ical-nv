@@ -1,8 +1,6 @@
 // icalevent_tests.nv — the off-by-one every calendar has shipped, and
 // the series assembled in the order RFC 5545 fixes.
 //
-// RED ON PURPOSE.
-//
 // The load-bearing vector is the all-day event.  RFC 5545 § 3.6.1
 // makes `DTEND` NON-INCLUSIVE, so a one-day event on 2026-01-05 is
 // written with `DTEND;VALUE=DATE:20260106`.  A reader that renders
@@ -72,8 +70,8 @@ fn test_a_missing_end_takes_the_specifications_default() [io]
     match icalevent.event_of(c)
         Err(_) => test.fail("that is a VEVENT")
         Ok(e)  =>
-            test.assert(e.has_end == false)
-            test.assert(e.has_duration == false)
+            test.assert(not e.has_end)
+            test.assert(not e.has_duration)
 
     test.case("the length of an event with neither is still an answer")
     match icalevent.event_of(c)

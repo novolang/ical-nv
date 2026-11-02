@@ -86,6 +86,101 @@ pub struct IcalLine
     // The value, unfolded and still escaped.
     value: Str
 
+// ── The byte-level helpers ───────────────────────────────────────────
+
+// Whether a UTF-8 byte continues the character before it.  The three
+// high bits of a continuation byte are `10`.
+fn is_continuation(byte: Int) -> Bool
+    (byte & 192) == 128
+
+// The largest offset at or below `limit` that a character begins at.
+//
+// Cutting mid-character produces two byte runs that are not text in any
+// encoding, so the fold walks back to the character the limit landed
+// inside.  `limit` is clamped to the string's own length.
+fn cut_at(s: Str, limit: Int) -> Int
+    let n = str.len(s)
+    var i = if limit > n
+        n
+    else
+        limit
+    while i > 0 and is_continuation(str.byte_at_or(s, i, 0))
+        i -= 1
+    i
+
+// A parameter's value, with the quotes RFC 5545 § 3.2 puts round it
+// removed, or the value trimmed when it was not quoted.
+fn unquote(piece: Str) -> Str
+    let n = str.len(piece)
+    if n >= 2 and str.byte_at_or(piece, 0, 0) == '"' and str.byte_at_or(piece, n - 1, 0) == '"'
+        str.slice(piece, 1, n - 1)
+    else
+        str.trim(piece)
+
+// The values of one parameter, split on the commas that are not inside
+// a quoted value and each unquoted.
+fn split_param_values(text: Str) -> [Str]
+    var out: [Str] = []
+    var start = 0
+    var i = 0
+    var quoted = false
+    while i < str.len(text)
+        let b = str.byte_at_or(text, i, 0)
+        if b == '"'
+            quoted = not quoted
+        elif b == ',' and not quoted
+            out = list.push(out, unquote(str.slice(text, start, i)))
+            start = i + 1
+        i += 1
+    list.push(out, unquote(str.slice(text, start, str.len(text))))
+    out
+
+// The name and each parameter of a content line's head, cut on the
+// semicolons that are not inside a quoted value.  Element zero is the
+// name.
+fn param_segments(head: Str) -> [Str]
+    var out: [Str] = []
+    var start = 0
+    var i = 0
+    var quoted = false
+    while i < str.len(head)
+        let b = str.byte_at_or(head, i, 0)
+        if b == '"'
+            quoted = not quoted
+        elif b == ';' and not quoted
+            out = list.push(out, str.slice(head, start, i))
+            start = i + 1
+        i += 1
+    list.push(out, str.slice(head, start, str.len(head)))
+    out
+
+// One parameter out of a segment.  A segment with no `=` keeps its text
+// as a name and answers no values, because a file written by a system
+// that got the grammar wrong is still worth reading.
+fn segment_param(seg: Str) -> IcalParam
+    let eq = str.index(seg, "=") ?? -1
+    if eq < 0
+        IcalParam { name: str.upper(str.trim(seg)), values: [] }
+    else
+        IcalParam { name: str.upper(str.trim(str.slice(seg, 0, eq))),
+                    values: split_param_values(str.slice(seg, eq + 1, str.len(seg))) }
+
+// Whether a parameter value needs the quotes RFC 5545 § 3.2 requires.
+fn needs_quotes(v: Str) -> Bool
+    str.contains(v, ":") or str.contains(v, ";") or str.contains(v, ",")
+
+// One parameter as RFC 5545 writes it.
+fn print_param(p: IcalParam) -> Str
+    if list.len(p.values) == 0
+        return p.name
+    var quoted: [Str] = []
+    for v in p.values
+        if needs_quotes(v)
+            quoted = list.push(quoted, "\"${v}\"")
+        else
+            quoted = list.push(quoted, v)
+    "${p.name}=${list.join(quoted, ",")}"
+
 // A parameter value.
 //
 // ```novo
@@ -95,7 +190,7 @@ pub struct IcalLine
 //     println("${list.len(icalline.param("VALUE", ["DATE"]).values)}")    // 1
 // ```
 pub fn param(name: Str, values: [Str]) -> IcalParam []
-    todo("ical-nv.icalline.param")
+    IcalParam { name: str.upper(name), values: values }
 
 // Split one unfolded content line into its name, parameters and
 // value.
@@ -114,7 +209,26 @@ pub fn param(name: Str, values: [Str]) -> IcalParam []
 //         Ok(l)  => println(l.value)         // 20260105
 // ```
 pub fn parse_line(logical: Str) -> Result<IcalLine, icalerror.IcalError> []
-    todo("ical-nv.icalline.parse_line")
+    let n = str.len(logical)
+    var i = 0
+    var quoted = false
+    var colon = -1
+    while i < n and colon < 0
+        let b = str.byte_at_or(logical, i, 0)
+        if b == '"'
+            quoted = not quoted
+        elif b == ':' and not quoted
+            colon = i
+        i += 1
+    if colon < 0
+        if quoted
+            return Err(IcalUnterminatedParam(0, 0))
+        return Err(IcalMalformedLine(0, 0, "a content line has no colon"))
+    let segments = param_segments(str.slice(logical, 0, colon))
+    var params: [IcalParam] = list.map(1..list.len(segments), k => segment_param(segments[k]))
+    Ok(IcalLine { name: str.upper(str.trim(segments[0])),
+                  params: params,
+                  value: str.slice(logical, colon + 1, n) })
 
 // Print one content line, unfolded.
 //
@@ -132,7 +246,14 @@ pub fn parse_line(logical: Str) -> Result<IcalLine, icalerror.IcalError> []
 //     println(icalline.print_line(l))        // SUMMARY:Team meeting
 // ```
 pub fn print_line(l: IcalLine) -> Str []
-    todo("ical-nv.icalline.print_line")
+    var parts: [Str] = []
+    parts = list.push(parts, l.name)
+    for p in l.params
+        parts = list.push(parts, ";")
+        parts = list.push(parts, print_param(p))
+    parts = list.push(parts, ":")
+    parts = list.push(parts, l.value)
+    list.join(parts, "")
 
 // A content line value.
 //
@@ -143,7 +264,7 @@ pub fn print_line(l: IcalLine) -> Str []
 //     println(icalline.line("UID", [], "abc@example").name)     // UID
 // ```
 pub fn line(name: Str, params: [IcalParam], value: Str) -> IcalLine []
-    todo("ical-nv.icalline.line")
+    IcalLine { name: str.upper(name), params: params, value: value }
 
 // The value of the first parameter with a name, or `None`.
 //
@@ -161,7 +282,13 @@ pub fn line(name: Str, params: [IcalParam], value: Str) -> IcalLine []
 //         None    => println("no TZID")
 // ```
 pub fn param_value(l: IcalLine, name: Str) -> ?Str []
-    todo("ical-nv.icalline.param_value")
+    let want = str.upper(name)
+    for p in l.params
+        if p.name == want
+            if list.len(p.values) == 0
+                return None
+            return Some(p.values[0])
+    None
 
 // Fold a line to a maximum octet width.
 //
@@ -178,7 +305,31 @@ pub fn param_value(l: IcalLine, name: Str) -> ?Str []
 //     println("${str.len(icalline.fold("SUMMARY:short", 75))}")
 // ```
 pub fn fold(logical: Str, width: Int) -> Str []
-    todo("ical-nv.icalline.fold")
+    if str.len(logical) <= width
+        return logical
+    var parts: [Str] = []
+    var i = 0
+    var first = true
+    let n = str.len(logical)
+    while i < n
+        // The first physical line holds `width` octets.  A continuation
+        // holds one less, because the space that unfolds it away is
+        // part of the line.
+        let room = if first
+            width
+        else
+            width - 1
+        let budget = if room < 1
+            1
+        else
+            room
+        let stop = cut_at(logical, i + budget)
+        if not first
+            parts = list.push(parts, "\r\n ")
+        parts = list.push(parts, str.slice(logical, i, stop))
+        i = stop
+        first = false
+    list.join(parts, "")
 
 // Unfold a stream into logical lines.
 //
@@ -194,7 +345,34 @@ pub fn fold(logical: Str, width: Int) -> Str []
 //     println("${list.len(icalline.unfold("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"))}")
 // ```
 pub fn unfold(stream: Str) -> [Str] []
-    todo("ical-nv.icalline.unfold")
+    let raw = str.split(stream, "\n")
+    // A stream that ends with a line break produces a final empty
+    // element, which is the break's own and not a line.
+    var count = list.len(raw)
+    if count > 0 and raw[count - 1] == ""
+        count -= 1
+    var out: [Str] = []
+    var open = false
+    var current = ""
+    for k in 0..count
+        let piece = raw[k]
+        let m = str.len(piece)
+        // The CR of a CRLF belongs to the break.
+        let line = if m > 0 and str.byte_at_or(piece, m - 1, 0) == '\r'
+            str.slice(piece, 0, m - 1)
+        else
+            piece
+        let b = str.byte_at_or(line, 0, 0)
+        if open and (b == ' ' or b == '\t')
+            current = "${current}${str.slice(line, 1, str.len(line))}"
+        else
+            if open
+                out = list.push(out, current)
+            current = line
+            open = true
+    if open
+        out = list.push(out, current)
+    out
 
 // RFC 5545 § 3.1's fold width, 75 octets.
 //
@@ -209,7 +387,7 @@ pub fn unfold(stream: Str) -> [Str] []
 //     println("${icalline.fold_width()}")    // 75
 // ```
 pub fn fold_width() -> Int []
-    todo("ical-nv.icalline.fold_width")
+    75
 
 // Escape a TEXT value: backslash, semicolon, comma and newline.
 //
@@ -225,7 +403,32 @@ pub fn fold_width() -> Int []
 //     println(icalline.escape_text("Tea, then cake"))    // Tea\, then cake
 // ```
 pub fn escape_text(text: Str) -> Str []
-    todo("ical-nv.icalline.escape_text")
+    var out: [Str] = []
+    var start = 0
+    var i = 0
+    let n = str.len(text)
+    while i < n
+        let b = str.byte_at_or(text, i, 0)
+        var repl = ""
+        if b == '\\'
+            repl = "\\\\"
+        elif b == ';'
+            repl = "\\;"
+        elif b == ','
+            repl = "\\,"
+        elif b == '\n'
+            repl = "\\n"
+        if repl == ""
+            i += 1
+        else
+            if i > start
+                out = list.push(out, str.slice(text, start, i))
+            out = list.push(out, repl)
+            i += 1
+            start = i
+    if start < n
+        out = list.push(out, str.slice(text, start, n))
+    list.join(out, "")
 
 // Unescape a TEXT value.
 //
@@ -241,7 +444,39 @@ pub fn escape_text(text: Str) -> Str []
 //     println(icalline.unescape_text("Tea\\, then cake"))   // Tea, then cake
 // ```
 pub fn unescape_text(text: Str) -> Str []
-    todo("ical-nv.icalline.unescape_text")
+    var out: [Str] = []
+    var start = 0
+    var i = 0
+    let n = str.len(text)
+    while i < n
+        if str.byte_at_or(text, i, 0) == '\\' and i + 1 < n
+            let c = str.byte_at_or(text, i + 1, 0)
+            var repl = ""
+            // How many bytes the escape is written with: the backslash
+            // and the letter, or the backslash alone when what follows
+            // it is not an escape at all.
+            var width = 2
+            if c == 'n' or c == 'N'
+                repl = "\n"
+            elif c == '\\'
+                repl = "\\"
+            elif c == ';'
+                repl = ";"
+            elif c == ','
+                repl = ","
+            else
+                repl = "\\"
+                width = 1
+            if i > start
+                out = list.push(out, str.slice(text, start, i))
+            out = list.push(out, repl)
+            i += width
+            start = i
+        else
+            i += 1
+    if start < n
+        out = list.push(out, str.slice(text, start, n))
+    list.join(out, "")
 
 // Split a multi-value property's raw value on unescaped commas.
 //
@@ -256,4 +491,21 @@ pub fn unescape_text(text: Str) -> Str []
 //     println("${list.len(icalline.split_values("one,two,three"))}")    // 3
 // ```
 pub fn split_values(raw: Str) -> [Str] []
-    todo("ical-nv.icalline.split_values")
+    var out: [Str] = []
+    var start = 0
+    var i = 0
+    let n = str.len(raw)
+    while i < n
+        let b = str.byte_at_or(raw, i, 0)
+        if b == '\\'
+            // Whatever follows the backslash is escaped, comma or
+            // not, so it cannot separate two values.
+            i += 2
+        elif b == ','
+            out = list.push(out, str.slice(raw, start, i))
+            i += 1
+            start = i
+        else
+            i += 1
+    list.push(out, str.slice(raw, start, n))
+    out

@@ -8,12 +8,6 @@ implementations are the Rust crate
 [`icalendar`](https://docs.rs/icalendar) and the Python package
 [`icalendar`](https://icalendar.readthedocs.io/).
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is
-declared with its full signature, but every body is a `todo()` that
-panics when called. The package is published so its design can be
-reviewed and depended on before it is implemented. Version 0.1.0 will
-be the first working release.
-
 ## What iCalendar is
 
 An iCalendar object is a tree of **components**. The outermost is
@@ -108,10 +102,7 @@ fn main() [io]
                                 None    => println("${e.summary}, timed")
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: ical-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`.
 
 ## What the package contains
 
@@ -273,34 +264,6 @@ following day and is shown on the preceding one, that an event
 carrying both `DTEND` and `DURATION` is read and then refuses both
 questions, and that a calendar built by `icalparse.calendar` passes
 its own check.
-
-The tests compile today and fail at run, each on the
-`not implemented: ical-nv.<module>.<fn>` panic that is its body. That
-is the expected state of an interface release. They turn green one at
-a time as bodies land.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| `icalerror.IcalError` and the other public types | the types are declared |
-| `icalerror.message`, `.code`, `.is_fatal`, `.line_of` | no |
-| `icalline.param`, `.line`, `.parse_line`, `.print_line`, `.param_value` | no |
-| `icalline.fold`, `.unfold`, `.fold_width` | no |
-| `icalline.escape_text`, `.unescape_text`, `.split_values` | no |
-| `icalvalue.default_kind`, `.allowed_kinds`, `.kind_name`, `.kind_named` | no |
-| `icalvalue.parse_value`, `.print_value`, `.kind_of` | no |
-| `icalvalue.text_of`, `.date_of`, `.datetime_of`, `.form_of`, `.form_tzid` | no |
-| `icalvalue.period_to`, `.period_for` | no |
-| `icalcomp.property`, `.property_raw`, `.value_of`, `.raw_of` | no |
-| `icalcomp.param_of`, `.tzid_of`, `.text_property` | no |
-| `icalcomp.component`, `.with_property`, `.with_child`, `.component_name` | no |
-| `icalcomp.property_named`, `.properties_named`, `.children_named`, `.property_count` | no |
-| `icalevent.event_of`, `.todo_of`, `.alarm_of`, `.freebusy_of`, `.timezone_of` | no |
-| `icalevent.is_all_day`, `.end_exclusive`, `.last_day`, `.duration_of` | no |
-| `icalevent.recurrence_of`, `.recurrence_id_of`, `.alarms_of`, `.to_component` | no |
-| `icalparse.parse`, `.parse_strict`, `.print`, `.check` | no |
-| `icalparse.prodid_of`, `.version_of`, `.calendar` | no |
 
 ## Licence
 

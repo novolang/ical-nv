@@ -1,7 +1,7 @@
 // icalvalue_tests.nv — the fourteen value types, the VALUE parameter,
 // and the three forms a DATE-TIME comes in.
 //
-// RED ON PURPOSE.  The vectors are RFC 5545 § 3.3's own examples.
+// The vectors are RFC 5545 § 3.3's own examples.
 
 use std.test
 use civil
@@ -134,7 +134,7 @@ fn test_the_remaining_types_parse_and_print_back() [io]
         Ok(_)  => test.fail("that is not a date")
         Err(e) =>
             test.assert(icalerror.code(e) == "bad-value")
-            test.assert(icalerror.is_fatal(e) == false)
+            test.assert(not icalerror.is_fatal(e))
 
 @test
 fn test_a_period_keeps_the_form_it_was_written_in() [io]
@@ -146,7 +146,7 @@ fn test_a_period_keeps_the_form_it_was_written_in() [io]
         Ok(d)  =>
             let at = civil.datetime(d, civil.midnight())
             let p = icalvalue.period_to(at, at)
-            test.assert(p.written_as_duration == false)
+            test.assert(not p.written_as_duration)
             test.assert(p.start.date.day == 5)
 
     test.case("start and duration")

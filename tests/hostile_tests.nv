@@ -1,0 +1,17 @@
+// hostile_tests.nv — a stream of deeply nested components.
+
+use std.test
+use std.list
+use icalparse
+
+@test
+fn test_deep_component_nesting_does_not_overflow_the_stack() [io]
+    let text = "BEGIN:VCALENDAR\r\n" + "BEGIN:X-A\r\n".repeat(100000) + "END:X-A\r\n".repeat(100000) + "END:VCALENDAR\r\n"
+    match icalparse.parse(text)
+        Err(_) => test.assert(true)
+        Ok(_)  => test.assert(false)
+
+    test.case("an honest nesting still reads")
+    match icalparse.parse("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nBEGIN:VALARM\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+        Ok(r)  => test.assert(list.len(r.calendars) == 1)
+        Err(_) => test.assert(false)

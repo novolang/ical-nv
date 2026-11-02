@@ -43,10 +43,14 @@
 // already in place, so no caller re-implements that order and no
 // caller forgets that `EXDATE` is applied last.
 
+use arith
 use civil
 use icalcomp
 use icalerror
+use icalline
 use icalvalue
+use rruleparse
+use rrulespec
 use rruleset
 use span
 
@@ -202,6 +206,202 @@ pub struct IcalTimezone
     // The component this was read from.
     component: icalcomp.IcalComponent
 
+// ── The private helpers ──────────────────────────────────────────────
+
+// The typed value of a property, or a fallback when the component has
+// no property of that name.
+fn value_named(c: icalcomp.IcalComponent, name: Str,
+               fallback: icalvalue.IcalValue) -> icalvalue.IcalValue
+    match icalcomp.property_named(c, name)
+        None    => fallback
+        Some(p) =>
+            let v = icalcomp.value_of(p)
+            v
+
+// A property as a reader sees it: the text it was written as when it
+// came from a file, and its printed value when the caller built it.
+fn display_text(c: icalcomp.IcalComponent, name: Str) -> Str
+    match icalcomp.property_named(c, name)
+        None    => ""
+        Some(p) =>
+            let raw = icalcomp.raw_of(p)
+            if str.len(raw) > 0
+                raw
+            else
+                icalvalue.print_value(icalcomp.value_of(p))
+
+// An INTEGER-valued property, or zero when it is absent or is not an
+// integer at all.
+fn integer_property(c: icalcomp.IcalComponent, name: Str) -> Int
+    match icalcomp.property_named(c, name)
+        None    => 0
+        Some(p) =>
+            let v = icalcomp.value_of(p)
+            match v
+                IcalIntegerVal(number) => number
+                _                      => 0
+
+// Whether a property of that name is there at all.
+fn has_property(c: icalcomp.IcalComponent, name: Str) -> Bool
+    list.len(icalcomp.properties_named(c, name)) > 0
+
+// 1970-01-01T00:00:00, the instant an event with no `DTSTART` is read
+// from.  A value has to be chosen somewhere, and this one is visible
+// in a round trip rather than quietly plausible.
+fn fallback_datetime() -> civil.CivilDateTime
+    let d = civil.date(1970, 1, 1)!
+    civil.datetime(d, civil.midnight())
+
+// A value read as an instant: a DATE becomes midnight of that day,
+// because an all-day event has to be put somewhere on a timeline
+// before a series can be generated from it.
+fn datetime_of_value(v: icalvalue.IcalValue) -> civil.CivilDateTime
+    match icalvalue.datetime_of(v)
+        Some(at) => at
+        None     =>
+            match icalvalue.date_of(v)
+                Some(d) => civil.datetime(d, civil.midnight())
+                None    => fallback_datetime()
+
+// Whether a value is a DATE-TIME rather than a DATE or anything else.
+fn is_datetime_value(v: icalvalue.IcalValue) -> Bool
+    match icalvalue.datetime_of(v)
+        Some(_) => true
+        None    => false
+
+// The day before a day, or `None` at the beginning of the calendar.
+fn day_before(d: civil.CivilDate) -> ?civil.CivilDate
+    match arith.add_days(d, -1)
+        Ok(earlier) => Some(earlier)
+        Err(_)      => None
+
+// A length between two instants, or zero for a pair that runs
+// backwards.
+fn seconds_between(a: civil.CivilDateTime, b: civil.CivilDateTime) -> span.TimeDelta
+    match arith.between(a, b)
+        Ok(d)  => d
+        // cov: skip — arith.between answers for every pair of representable instants, so its overflow arm is unreachable here
+        Err(_) => span.seconds(0)
+
+// The instant a length after another, or the instant itself when the
+// arithmetic leaves the representable range.
+fn with_length(a: civil.CivilDateTime, length: span.TimeDelta) -> civil.CivilDateTime
+    match arith.add_delta(a, length)
+        Ok(dt) => dt
+        Err(_) => a
+
+// The event's `DTSTART` as an instant.
+fn start_datetime(e: IcalEvent) -> civil.CivilDateTime
+    let start = e.start
+    datetime_of_value(start)
+
+// A start moved on by a length, as the same kind of value it was: a
+// DATE stays a DATE and a DATE-TIME stays a DATE-TIME.
+fn shifted_end(start: icalvalue.IcalValue, length: span.TimeDelta) -> icalvalue.IcalValue
+    if let Some(d) = icalvalue.date_of(start)
+        let days = span.as_seconds(length) / 86400
+        match arith.add_days(d, days)
+            Ok(later) => IcalDateVal(later)
+            Err(_)    => start
+    else
+        let form = icalvalue.form_of(start) ?? IcalFloatingTime
+        IcalDateTimeVal(with_length(datetime_of_value(start), length), form)
+
+// The length a `DURATION` property names, or `None` for a property
+// whose value is not a duration at all.
+fn length_of(p: icalcomp.IcalProperty) -> ?span.TimeDelta
+    match icalcomp.value_of(p)
+        IcalDurationVal(length) => Some(length)
+        _                       => None
+
+// The end of an event whose component carried a `DURATION`.
+fn end_with_duration(e: IcalEvent) -> icalvalue.IcalValue
+    let start = e.start
+    let comp = e.component
+    match icalcomp.property_named(comp, "DURATION")
+        None    => start
+        Some(p) =>
+            match length_of(p)
+                Some(length) => shifted_end(start, length)
+                None         => start
+
+// RFC 5545 § 3.6.1's default end: one day after a date-valued start,
+// and the start itself for a timed one.
+fn default_end(e: IcalEvent) -> Result<icalvalue.IcalValue, icalerror.IcalError> []
+    let start = e.start
+    if not is_all_day(e)
+        return Ok(start)
+    match icalvalue.date_of(start)
+        Some(d) =>
+            match arith.add_days(d, 1)
+                Ok(later) => Ok(IcalDateVal(later))
+                Err(_)    => Ok(start)
+        // cov: skip — is_all_day read Some from this same value, so icalvalue.date_of cannot answer None here
+        None    => Ok(start)
+
+// The rule of an `RRULE` property: its typed value when it has one,
+// and a re-parse of its text when a read kept the text after a
+// refusal.
+fn rule_of(p: icalcomp.IcalProperty) -> Result<rrulespec.Rrule, icalerror.IcalError> []
+    let v = icalcomp.value_of(p)
+    match v
+        IcalRecurVal(rule) => Ok(rule)
+        _                  =>
+            let raw = icalcomp.raw_of(p)
+            match rruleparse.parse(raw)
+                Ok(rule) => Ok(rule)
+                Err(_)   => Err(IcalBadValue("RRULE", "RECUR", raw))
+
+// One DATE or DATE-TIME in the basic format, as an instant.
+fn one_datetime(text: Str) -> ?civil.CivilDateTime
+    match icalvalue.parse_value(IcalKindDateTime, text, IcalFloatingTime)
+        Ok(v)  =>
+            match icalvalue.datetime_of(v)
+                Some(at) => Some(at)
+                // cov: skip — parse_value answered Ok for DATE-TIME, so it answered an IcalDateTimeVal
+                None     => None
+        Err(_) =>
+            match icalvalue.parse_value(IcalKindDate, text, IcalFloatingTime)
+                Ok(v)  =>
+                    match icalvalue.date_of(v)
+                        Some(d) => Some(civil.datetime(d, civil.midnight()))
+                        // cov: skip — parse_value answered Ok for DATE, so it answered an IcalDateVal
+                        None    => None
+                Err(_) => None
+
+// Every instant an `RDATE` or `EXDATE` property names, however it was
+// written: a typed value, or a comma-separated run of them.
+fn datetimes_of(p: icalcomp.IcalProperty) -> [civil.CivilDateTime]
+    var text = icalcomp.raw_of(p)
+    if str.len(text) == 0
+        text = icalvalue.print_value(icalcomp.value_of(p))
+    var out: [civil.CivilDateTime] = []
+    for piece in icalline.split_values(text)
+        if let Some(at) = one_datetime(piece)
+            list.push(out, at)
+    out
+
+// One PERIOD.
+fn one_period(text: Str) -> ?icalvalue.IcalPeriod
+    match icalvalue.parse_value(IcalKindPeriod, text, IcalFloatingTime)
+        Ok(v)  =>
+            match v
+                IcalPeriodVal(period) => Some(period)
+                // cov: skip — parse_value answered Ok for PERIOD, so it answered an IcalPeriodVal
+                _                     => None
+        Err(_) => None
+
+// Every period a `FREEBUSY` property names.
+fn periods_of(p: icalcomp.IcalProperty) -> [icalvalue.IcalPeriod]
+    var text = icalcomp.raw_of(p)
+    if str.len(text) == 0
+        text = icalvalue.print_value(icalcomp.value_of(p))
+    var out: [icalvalue.IcalPeriod] = []
+    for piece in icalline.split_values(text)
+        if let Some(period) = one_period(piece)
+            list.push(out, period)
+    out
+
 // Read a `VEVENT`.
 //
 // Refuses a component that is not a `VEVENT`. Does NOT refuse one
@@ -220,7 +420,20 @@ pub struct IcalTimezone
 //         Err(_) => println("that is not a VEVENT")
 // ```
 pub fn event_of(c: icalcomp.IcalComponent) -> Result<IcalEvent, icalerror.IcalError> []
-    todo("ical-nv.icalevent.event_of")
+    let name = icalcomp.component_name(c)
+    if name != "VEVENT"
+        return Err(IcalUnbalancedComponent("VEVENT", name))
+    Ok(IcalEvent {
+        uid: icalcomp.text_property(c, "UID"),
+        dtstamp: display_text(c, "DTSTAMP"),
+        start: value_named(c, "DTSTART", IcalTextVal("")),
+        summary: icalcomp.text_property(c, "SUMMARY"),
+        description: icalcomp.text_property(c, "DESCRIPTION"),
+        location: icalcomp.text_property(c, "LOCATION"),
+        status: icalcomp.text_property(c, "STATUS"),
+        has_end: has_property(c, "DTEND"),
+        has_duration: has_property(c, "DURATION"),
+        component: c })
 
 // Read a `VTODO`.
 //
@@ -234,7 +447,17 @@ pub fn event_of(c: icalcomp.IcalComponent) -> Result<IcalEvent, icalerror.IcalEr
 //         Ok(t)  => println(t.uid)
 // ```
 pub fn todo_of(c: icalcomp.IcalComponent) -> Result<IcalTodo, icalerror.IcalError> []
-    todo("ical-nv.icalevent.todo_of")
+    let name = icalcomp.component_name(c)
+    if name != "VTODO"
+        return Err(IcalUnbalancedComponent("VTODO", name))
+    Ok(IcalTodo {
+        uid: icalcomp.text_property(c, "UID"),
+        dtstamp: display_text(c, "DTSTAMP"),
+        summary: icalcomp.text_property(c, "SUMMARY"),
+        status: icalcomp.text_property(c, "STATUS"),
+        percent_complete: integer_property(c, "PERCENT-COMPLETE"),
+        has_due: has_property(c, "DUE"),
+        component: c })
 
 // Read a `VALARM`.
 //
@@ -248,7 +471,27 @@ pub fn todo_of(c: icalcomp.IcalComponent) -> Result<IcalTodo, icalerror.IcalErro
 //         Ok(a)  => println("${a.repeat}")
 // ```
 pub fn alarm_of(c: icalcomp.IcalComponent) -> Result<IcalAlarm, icalerror.IcalError> []
-    todo("ical-nv.icalevent.alarm_of")
+    let name = icalcomp.component_name(c)
+    if name != "VALARM"
+        return Err(IcalUnbalancedComponent("VALARM", name))
+    // An absent `TRIGGER` is relative: RFC 5545 § 3.8.6.3 makes the
+    // duration form the default, and a component with no trigger at
+    // all is not this call's to refuse.
+    var relative = true
+    var related = false
+    match icalcomp.property_named(c, "TRIGGER")
+        Some(p) =>
+            if is_datetime_value(icalcomp.value_of(p))
+                relative = false
+            related = str.upper(icalcomp.param_of(p, "RELATED") ?? "") == "END"
+        None    =>
+            relative = true
+    Ok(IcalAlarm {
+        action: icalcomp.text_property(c, "ACTION"),
+        trigger_is_relative: relative,
+        trigger_related_to_end: related,
+        repeat: integer_property(c, "REPEAT"),
+        component: c })
 
 // Read a `VFREEBUSY`.
 //
@@ -262,7 +505,18 @@ pub fn alarm_of(c: icalcomp.IcalComponent) -> Result<IcalAlarm, icalerror.IcalEr
 //         Ok(f)  => println(f.organizer)
 // ```
 pub fn freebusy_of(c: icalcomp.IcalComponent) -> Result<IcalFreeBusy, icalerror.IcalError> []
-    todo("ical-nv.icalevent.freebusy_of")
+    let name = icalcomp.component_name(c)
+    if name != "VFREEBUSY"
+        return Err(IcalUnbalancedComponent("VFREEBUSY", name))
+    var busy: [icalvalue.IcalPeriod] = []
+    for p in icalcomp.properties_named(c, "FREEBUSY")
+        for period in periods_of(p)
+            list.push(busy, period)
+    Ok(IcalFreeBusy {
+        uid: icalcomp.text_property(c, "UID"),
+        organizer: display_text(c, "ORGANIZER"),
+        busy: busy,
+        component: c })
 
 // Read a `VTIMEZONE`.
 //
@@ -276,7 +530,14 @@ pub fn freebusy_of(c: icalcomp.IcalComponent) -> Result<IcalFreeBusy, icalerror.
 //         Ok(z)  => println("${list.len(z.daylight)}")
 // ```
 pub fn timezone_of(c: icalcomp.IcalComponent) -> Result<IcalTimezone, icalerror.IcalError> []
-    todo("ical-nv.icalevent.timezone_of")
+    let name = icalcomp.component_name(c)
+    if name != "VTIMEZONE"
+        return Err(IcalUnbalancedComponent("VTIMEZONE", name))
+    Ok(IcalTimezone {
+        tzid: icalcomp.text_property(c, "TZID"),
+        standard: icalcomp.children_named(c, "STANDARD"),
+        daylight: icalcomp.children_named(c, "DAYLIGHT"),
+        component: c })
 
 // Whether the event is an all-day one — a `DTSTART` that is a DATE.
 //
@@ -290,7 +551,10 @@ pub fn timezone_of(c: icalcomp.IcalComponent) -> Result<IcalTimezone, icalerror.
 //         Ok(e)  => println("${icalevent.is_all_day(e)}")
 // ```
 pub fn is_all_day(e: IcalEvent) -> Bool []
-    todo("ical-nv.icalevent.is_all_day")
+    let start = e.start
+    match icalvalue.date_of(start)
+        Some(_) => true
+        None    => false
 
 // The event's NON-INCLUSIVE end, as RFC 5545 § 3.6.1 defines it.
 //
@@ -318,7 +582,13 @@ pub fn is_all_day(e: IcalEvent) -> Bool []
 //                 Err(_) => println("DTEND and DURATION are both present")
 // ```
 pub fn end_exclusive(e: IcalEvent) -> Result<icalvalue.IcalValue, icalerror.IcalError> []
-    todo("ical-nv.icalevent.end_exclusive")
+    if e.has_end and e.has_duration
+        return Err(IcalBothEndAndDuration("VEVENT"))
+    if e.has_duration
+        return Ok(end_with_duration(e))
+    if e.has_end
+        return Ok(value_named(e.component, "DTEND", e.start))
+    default_end(e)
 
 // The last day an all-day event covers, which is the day before its
 // non-inclusive end.
@@ -340,7 +610,15 @@ pub fn end_exclusive(e: IcalEvent) -> Result<icalvalue.IcalValue, icalerror.Ical
 //                 None    => println("not an all-day event")
 // ```
 pub fn last_day(e: IcalEvent) -> ?civil.CivilDate []
-    todo("ical-nv.icalevent.last_day")
+    if is_all_day(e)
+        match end_exclusive(e)
+            Err(_) => None
+            Ok(v)  =>
+                match icalvalue.date_of(v)
+                    Some(d) => day_before(d)
+                    None    => None
+    else
+        None
 
 // How long the event lasts.
 //
@@ -361,7 +639,24 @@ pub fn last_day(e: IcalEvent) -> ?civil.CivilDate []
 //                 Err(_) => println("DTEND and DURATION are both present")
 // ```
 pub fn duration_of(e: IcalEvent) -> Result<span.TimeDelta, icalerror.IcalError> []
-    todo("ical-nv.icalevent.duration_of")
+    if e.has_end and e.has_duration
+        return Err(IcalBothEndAndDuration("VEVENT"))
+    if e.has_duration
+        var total = span.seconds(0)
+        match icalcomp.property_named(e.component, "DURATION")
+            Some(p) =>
+                match length_of(p)
+                    Some(length) =>
+                        total = length
+                    None         =>
+                        total = span.seconds(0)
+            None    =>
+                total = span.seconds(0)
+        return Ok(total)
+    // The `!` cannot fire: `end_exclusive` refuses only the pair this
+    // call refused above.
+    let end = end_exclusive(e)!
+    Ok(seconds_between(start_datetime(e), datetime_of_value(end)))
 
 // The event's whole series, as an rrule-nv recurrence set.
 //
@@ -385,7 +680,21 @@ pub fn duration_of(e: IcalEvent) -> Result<span.TimeDelta, icalerror.IcalError> 
 //                 Err(_) => println("the recurrence rule does not parse")
 // ```
 pub fn recurrence_of(e: IcalEvent) -> Result<rruleset.RruleSet, icalerror.IcalError> []
-    todo("ical-nv.icalevent.recurrence_of")
+    let comp = e.component
+    var s = rruleset.set(start_datetime(e), is_all_day(e))
+    for p in icalcomp.properties_named(comp, "RRULE")
+        match rule_of(p)
+            Ok(rule) =>
+                s = rruleset.with_rule(s, rule)
+            Err(err) =>
+                return Err(err)
+    for p in icalcomp.properties_named(comp, "RDATE")
+        for at in datetimes_of(p)
+            s = rruleset.with_rdate(s, at)
+    for p in icalcomp.properties_named(comp, "EXDATE")
+        for at in datetimes_of(p)
+            s = rruleset.with_exdate(s, at)
+    Ok(s)
 
 // The `RECURRENCE-ID` of an event that overrides one occurrence of a
 // series, or `None`.
@@ -408,7 +717,11 @@ pub fn recurrence_of(e: IcalEvent) -> Result<rruleset.RruleSet, icalerror.IcalEr
 //                 None    => println("this is the series itself")
 // ```
 pub fn recurrence_id_of(e: IcalEvent) -> ?icalvalue.IcalValue []
-    todo("ical-nv.icalevent.recurrence_id_of")
+    match icalcomp.property_named(e.component, "RECURRENCE-ID")
+        None    => None
+        Some(p) =>
+            let v = icalcomp.value_of(p)
+            Some(v)
 
 // The `VALARM`s inside an event.
 //
@@ -422,7 +735,11 @@ pub fn recurrence_id_of(e: IcalEvent) -> ?icalvalue.IcalValue []
 //         Ok(e)  => println("${list.len(icalevent.alarms_of(e))}")
 // ```
 pub fn alarms_of(e: IcalEvent) -> [IcalAlarm] []
-    todo("ical-nv.icalevent.alarms_of")
+    var out: [IcalAlarm] = []
+    for child in icalcomp.children_named(e.component, "VALARM")
+        if let Ok(a) = alarm_of(child)
+            list.push(out, a)
+    out
 
 // The event as a component, ready to print.
 //
@@ -439,4 +756,5 @@ pub fn alarms_of(e: IcalEvent) -> [IcalAlarm] []
 //         Ok(e)  => println(icalcomp.component_name(icalevent.to_component(e)))
 // ```
 pub fn to_component(e: IcalEvent) -> icalcomp.IcalComponent []
-    todo("ical-nv.icalevent.to_component")
+    let c = e.component
+    c

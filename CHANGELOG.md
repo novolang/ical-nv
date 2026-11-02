@@ -5,6 +5,100 @@ All notable changes to ical-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## Unreleased
+
+### Fixed
+
+- `icalparse.parse` refuses components nested more than 32 deep with `IcalMalformedLine`.
+
+## 0.1.0 — 2026-10-11
+
+**The bodies, and every suite green.** The interface release published
+the design; this release is that design with nothing left as a
+`todo()`. No signature, effect row or doc block moved, and the five
+suites — 43 tests — pass, in the directory run and one file at a time.
+
+### Added
+
+- `icalerror` — `message`, `code`, `is_fatal` and `line_of`, over all
+  ten refusals. `line_of` answers the logical line for the two faults
+  that have one and zero for every other, which is what lets a caller
+  print a complaint about a file rather than about a line.
+- `icalline` — `parse_line`, `print_line`, `param`, `line` and
+  `param_value`; `fold` counting octets and cutting only on a
+  character boundary; `unfold` accepting a bare LF as a line break,
+  because half the files in the world are written with one;
+  `escape_text` and `unescape_text`, both byte scans that keep a
+  backslash before anything else as written; and `split_values`
+  splitting on unescaped commas only.
+- `icalvalue` — all fourteen types parsed and printed, the three
+  DATE-TIME forms kept as written rather than normalised, the `VALUE`
+  parameter honoured and checked, and the RFC property tables behind
+  `default_kind` and `allowed_kinds`. An absent or refused text is
+  `IcalBadValue("", kind, raw)` — a complaint, not a refusal.
+- `icalcomp` — the tree, with `value_of` beside `raw_of`: a property
+  read from a file carries the typed value AND the text it was
+  written with, which is what keeps an `X-` property's value intact
+  through a round trip. `with_property` and `with_child` clone, so
+  they are "the same component with one more" rather than an append
+  into the caller's list.
+- `icalevent` — the five typed views, with the component each was read
+  from travelling inside it; `end_exclusive` computing RFC 5545
+  § 3.6.1's default (one day for a date-valued start, zero for a timed
+  one) and refusing only the `DTEND`-and-`DURATION` pair; `last_day`
+  converting for the renderer; and `recurrence_of` assembling
+  `DTSTART`, `RRULE`, `RDATE` and `EXDATE` into an rrule-nv set in the
+  order § 3.8.5 fixes.
+- `icalparse` — `parse`, which builds the tree, keeps a property whose
+  value did not parse with its text, and answers the calendars beside
+  every complaint; `parse_strict`, which answers the first complaint as
+  the refusal; `print`, deterministic and CRLF-separated, folding at
+  the width it is given; `check`, running the required properties of
+  every component, the `VERSION` value, the `DTEND`/`DURATION` rule and
+  the end-before-start rule over a built tree; and `calendar`, which
+  starts a conformant one.
+- `tests/ical_edge_tests.nv` — the supplementary suite, 24 tests, for
+  the arms the four suites beside it leave unvisited: every refusal's
+  sentence and code, both halves of each of the fourteen value types,
+  the fold that cuts only on a character boundary, the arithmetic that
+  runs off the calendar, and the five faults that stop a parse.
+  `publish` measures 99% of 942 instrumented lines over the five.
+
+### Changed
+
+- The six `x == false` comparisons in the suites are `not x`. They are
+  pre-existing — the same count on every file before this release — and
+  `novo.lint`'s `redundant-bool` suggested each one; no predicate
+  changed.
+
+### Known
+
+- **`check` does not require `DTSTART` in a `VEVENT`.** RFC 5545
+  § 3.6.1 makes it required unless the enclosing object carries
+  `METHOD`, and that condition lives on the parent component, which
+  `check` does not thread through its recursion. `UID` and `DTSTAMP`,
+  which are unconditional, are checked.
+- **`icalparse.parse` refuses a property line that sits outside any
+  component** (`IcalMalformedLine`, "a property outside any component")
+  rather than complaining: there is no component to keep it on, and
+  dropping it silently is how a headerless file loses its first line.
+  The `parse` doc comment's list of fatal faults names the other three.
+- **No time zone is resolved**, unchanged from the interface release: a
+  `TZID` is carried as written and a `VTIMEZONE` as its components.
+- **A component with no `DTSTART` reads `start` as the empty text
+  value**, and its length is zero. Nothing invents a date for it, and
+  `end_exclusive` answers the same empty value back.
+- **A value that parsed prints canonically**, so a `RECUR` written with
+  lower-case names comes back upper-cased and a fold point may move.
+  This is the round trip the README's rule 17 states; a caller that
+  must reproduce the original keeps the original.
+- **Eight lines under `src/` cannot be reached and are excused** with
+  `// cov: skip` and the reason beside each: the three `arith.between`
+  overflow arms, which need two instants further apart than any pair of
+  `CivilDateTime`s can be, and five arms — in `default_end`,
+  `one_datetime` and `one_period` — that the call above them has
+  already decided. The publish lists them rather than hiding them.
+
 ## 0.0.2 — 2026-09-28
 
 The dependency ranges move to the dependencies' current releases.  A

@@ -43,8 +43,12 @@
 // parsers would disagree about what `BYDAY` means the first time one
 // of them was improved.
 
+use arith
 use civil
 use icalerror
+use icalline
+use iso8601
+use rruleparse
 use rrulespec
 use span
 
@@ -184,6 +188,241 @@ pub enum IcalValue
     // `-0030`.
     IcalUtcOffsetVal(minutes: Int)
 
+// ── The private helpers ──────────────────────────────────────────────
+
+// One ASCII digit as its value.  `all_digits` is what checks that the
+// byte there is one.
+fn digit_at(s: Str, i: Int) -> Int
+    str.byte_at_or(s, i, 0) - '0'
+
+// Whether every byte of `s` in `[from, to)` is an ASCII digit.
+fn all_digits(s: Str, from: Int, to: Int) -> Bool
+    var i = from
+    while i < to
+        let b = str.byte_at_or(s, i, 0)
+        if b < '0' or b > '9'
+            return false
+        i += 1
+    true
+
+// The decimal number written in `[from, to)`, which the caller has
+// checked is all digits.
+fn number_at(s: Str, from: Int, to: Int) -> Int
+    var n = 0
+    var i = from
+    while i < to
+        n = n * 10 + digit_at(s, i)
+        i += 1
+    n
+
+// A number padded to a width with leading zeroes, which is how every
+// field of every date, time and offset is written.
+fn pad(n: Int, width: Int) -> Str
+    str.pad_left(str.from_int(n), width, "0")
+
+// Whether a form is the UTC one.  A match rather than a comparison,
+// because this is an enum and enum values are not ordered.
+fn is_utc(f: IcalTimeForm) -> Bool
+    match f
+        IcalUtcTime => true
+        _           => false
+
+// The TEXT-typed properties of RFC 5545.
+fn is_text_property(p: Str) -> Bool
+    if p == "CALSCALE" or p == "METHOD" or p == "PRODID" or p == "VERSION"
+        return true
+    if p == "CATEGORIES" or p == "CLASS" or p == "COMMENT" or p == "DESCRIPTION"
+        return true
+    if p == "LOCATION" or p == "RESOURCES" or p == "STATUS" or p == "SUMMARY"
+        return true
+    if p == "TRANSP" or p == "CONTACT" or p == "RELATED-TO" or p == "UID"
+        return true
+    if p == "TZID" or p == "TZNAME" or p == "ACTION" or p == "REQUEST-STATUS"
+        return true
+    false
+
+// A DATE in RFC 5545 § 3.3.4's basic format: eight digits.
+fn basic_date(text: Str) -> ?civil.CivilDate
+    if str.len(text) != 8 or not all_digits(text, 0, 8)
+        return None
+    match civil.date(number_at(text, 0, 4), number_at(text, 4, 6), number_at(text, 6, 8))
+        Ok(d)  => Some(d)
+        Err(_) => None
+
+// A TIME in § 3.3.12's basic format: six digits and no zone.  The
+// caller has already taken a trailing `Z` off.
+fn basic_time(text: Str) -> ?civil.CivilTime
+    if str.len(text) != 6 or not all_digits(text, 0, 6)
+        return None
+    match civil.time_of(number_at(text, 0, 2), number_at(text, 2, 4),
+                        number_at(text, 4, 6), 0)
+        Ok(t)  => Some(t)
+        Err(_) => None
+
+// A DATE-TIME in § 3.3.5's basic format: the date, a `T`, the time.
+fn basic_datetime(text: Str) -> ?civil.CivilDateTime
+    if str.len(text) != 15 or str.byte_at_or(text, 8, 0) != 'T'
+        return None
+    match basic_date(str.slice(text, 0, 8))
+        None    => None
+        Some(d) =>
+            match basic_time(str.slice(text, 9, 15))
+                None    => None
+                Some(t) => Some(civil.datetime(d, t))
+
+// A DATE as § 3.3.4 writes it.
+fn date_text(d: civil.CivilDate) -> Str
+    "${pad(d.year, 4)}${pad(d.month, 2)}${pad(d.day, 2)}"
+
+// A TIME as § 3.3.12 writes it, with the `Z` the UTC form carries.
+fn time_text(t: civil.CivilTime, form: IcalTimeForm) -> Str
+    let stamp = "${pad(t.hour, 2)}${pad(t.minute, 2)}${pad(t.second, 2)}"
+    if is_utc(form)
+        "${stamp}Z"
+    else
+        stamp
+
+// A DATE-TIME as § 3.3.5 writes it.  A zoned form's identifier is in
+// the property's `TZID` parameter and not in the value, so the text
+// here is the wall time either way.
+fn datetime_text(at: civil.CivilDateTime, form: IcalTimeForm) -> Str
+    "${date_text(at.date)}T${time_text(at.time, form)}"
+
+// A UTC-OFFSET as § 3.3.14 writes it: a sign, the hours, the minutes.
+fn offset_text(minutes: Int) -> Str
+    let sign = if minutes < 0
+        "-"
+    else
+        "+"
+    let total = if minutes < 0
+        -minutes
+    else
+        minutes
+    "${sign}${pad(total / 60, 2)}${pad(total % 60, 2)}"
+
+// A PERIOD as § 3.3.9 writes it, in whichever of the two forms the
+// value was read from.
+fn period_text(p: IcalPeriod) -> Str
+    let start = datetime_text(p.start, IcalFloatingTime)
+    if p.written_as_duration
+        "${start}/${iso8601.format_duration(p.length)}"
+    else
+        "${start}/${datetime_text(p.end, IcalFloatingTime)}"
+
+// The length between two instants, or zero for a pair that runs
+// backwards — the value is still an answer, and `end_exclusive` in
+// `icalevent` is where a caller learns a pair does not run forwards.
+fn length_between(a: civil.CivilDateTime, b: civil.CivilDateTime) -> span.TimeDelta
+    match arith.between(a, b)
+        Ok(d)  => d
+        // cov: skip — arith.between answers for every pair of representable instants, so its overflow arm is unreachable here
+        Err(_) => span.seconds(0)
+
+// The instant a length after another, or the instant itself when the
+// arithmetic leaves the representable range.
+fn end_after(a: civil.CivilDateTime, length: span.TimeDelta) -> civil.CivilDateTime
+    match arith.add_delta(a, length)
+        Ok(dt) => dt
+        Err(_) => a
+
+// BOOLEAN, § 3.3.2: the text is `TRUE` or `FALSE`, and a file that
+// writes it in another case is still saying which.
+fn bool_value(raw: Str) -> Result<IcalValue, icalerror.IcalError> []
+    let up = str.upper(str.trim(raw))
+    if up == "TRUE"
+        return Ok(IcalBooleanVal(true))
+    if up == "FALSE"
+        return Ok(IcalBooleanVal(false))
+    Err(IcalBadValue("", "BOOLEAN", raw))
+
+fn date_value(raw: Str) -> Result<IcalValue, icalerror.IcalError> []
+    match basic_date(raw)
+        Some(d) => Ok(IcalDateVal(d))
+        None    => Err(IcalBadValue("", "DATE", raw))
+
+fn datetime_value(raw: Str, form: IcalTimeForm) -> Result<IcalValue, icalerror.IcalError> []
+    let n = str.len(raw)
+    var body = raw
+    var f = form
+    if n > 0 and str.byte_at_or(raw, n - 1, 0) == 'Z'
+        body = str.slice(raw, 0, n - 1)
+        f = IcalUtcTime
+    match basic_datetime(body)
+        Some(at) => Ok(IcalDateTimeVal(at, f))
+        None     => Err(IcalBadValue("", "DATE-TIME", raw))
+
+fn time_value(raw: Str, form: IcalTimeForm) -> Result<IcalValue, icalerror.IcalError> []
+    let n = str.len(raw)
+    var body = raw
+    var f = form
+    if n > 0 and str.byte_at_or(raw, n - 1, 0) == 'Z'
+        body = str.slice(raw, 0, n - 1)
+        f = IcalUtcTime
+    match basic_time(body)
+        Some(t) => Ok(IcalTimeVal(t, f))
+        None    => Err(IcalBadValue("", "TIME", raw))
+
+fn duration_value(raw: Str) -> Result<IcalValue, icalerror.IcalError> []
+    match iso8601.parse_duration(raw)
+        Ok(d)  => Ok(IcalDurationVal(d))
+        Err(_) => Err(IcalBadValue("", "DURATION", raw))
+
+fn float_value(raw: Str) -> Result<IcalValue, icalerror.IcalError> []
+    match str.to_float(str.trim(raw))
+        Some(x) => Ok(IcalFloatVal(x))
+        None    => Err(IcalBadValue("", "FLOAT", raw))
+
+fn integer_value(raw: Str) -> Result<IcalValue, icalerror.IcalError> []
+    match str.to_int(str.trim(raw))
+        Some(n) => Ok(IcalIntegerVal(n))
+        None    => Err(IcalBadValue("", "INTEGER", raw))
+
+fn recur_value(raw: Str) -> Result<IcalValue, icalerror.IcalError> []
+    match rruleparse.parse(raw)
+        Ok(r)  => Ok(IcalRecurVal(r))
+        Err(_) => Err(IcalBadValue("", "RECUR", raw))
+
+// UTC-OFFSET, § 3.3.14: a sign, two digits of hours, two of minutes,
+// and an optional seconds field this representation cannot keep — so
+// one that is not zero is refused rather than quietly dropped.
+fn offset_value(raw: Str) -> Result<IcalValue, icalerror.IcalError> []
+    let n = str.len(raw)
+    if n != 5 and n != 7
+        return Err(IcalBadValue("", "UTC-OFFSET", raw))
+    let marker = str.byte_at_or(raw, 0, 0)
+    var sign = 1
+    if marker == '-'
+        sign = -1
+    elif marker != '+'
+        return Err(IcalBadValue("", "UTC-OFFSET", raw))
+    if not all_digits(raw, 1, n)
+        return Err(IcalBadValue("", "UTC-OFFSET", raw))
+    let hours = number_at(raw, 1, 3)
+    let mins = number_at(raw, 3, 5)
+    if hours > 23 or mins > 59
+        return Err(IcalBadValue("", "UTC-OFFSET", raw))
+    if n == 7 and number_at(raw, 5, 7) != 0
+        return Err(IcalBadValue("", "UTC-OFFSET", raw))
+    Ok(IcalUtcOffsetVal(sign * (hours * 60 + mins)))
+
+// PERIOD, § 3.3.9: `start/end` or `start/duration`, and which one it
+// was is a field of the value.
+fn period_value(raw: Str) -> Result<IcalValue, icalerror.IcalError> []
+    let slash = str.index(raw, "/") ?? -1
+    if slash < 0
+        return Err(IcalBadValue("", "PERIOD", raw))
+    let left = str.slice(raw, 0, slash)
+    let right = str.slice(raw, slash + 1, str.len(raw))
+    match basic_datetime(left)
+        None        => Err(IcalBadValue("", "PERIOD", raw))
+        Some(start) =>
+            match basic_datetime(right)
+                Some(end) => Ok(IcalPeriodVal(period_to(start, end)))
+                None      =>
+                    match iso8601.parse_duration(right)
+                        Ok(length) => Ok(IcalPeriodVal(period_for(start, length)))
+                        Err(_)     => Err(IcalBadValue("", "PERIOD", raw))
+
 // The value type a property carries when no `VALUE` parameter says
 // otherwise, or `None` for a property this package does not know.
 //
@@ -202,7 +441,32 @@ pub enum IcalValue
 //         None    => println("not a property this package knows")
 // ```
 pub fn default_kind(property: Str) -> ?IcalValueKind []
-    todo("ical-nv.icalvalue.default_kind")
+    let p = str.upper(str.trim(property))
+    if p == "DTSTART" or p == "DTEND" or p == "DUE" or p == "DTSTAMP"
+        return Some(IcalKindDateTime)
+    if p == "CREATED" or p == "LAST-MODIFIED" or p == "COMPLETED"
+        return Some(IcalKindDateTime)
+    if p == "RECURRENCE-ID" or p == "EXDATE" or p == "RDATE"
+        return Some(IcalKindDateTime)
+    if p == "TZOFFSETFROM" or p == "TZOFFSETTO"
+        return Some(IcalKindUtcOffset)
+    if p == "DURATION" or p == "TRIGGER"
+        return Some(IcalKindDuration)
+    if p == "PERCENT-COMPLETE" or p == "PRIORITY" or p == "REPEAT" or p == "SEQUENCE"
+        return Some(IcalKindInteger)
+    if p == "GEO"
+        return Some(IcalKindFloat)
+    if p == "FREEBUSY"
+        return Some(IcalKindPeriod)
+    if p == "RRULE"
+        return Some(IcalKindRecur)
+    if p == "ATTACH" or p == "URL" or p == "TZURL"
+        return Some(IcalKindUri)
+    if p == "ATTENDEE" or p == "ORGANIZER"
+        return Some(IcalKindCalAddress)
+    if is_text_property(p)
+        return Some(IcalKindText)
+    None
 
 // The value types a `VALUE` parameter may name on a property.
 //
@@ -219,7 +483,16 @@ pub fn default_kind(property: Str) -> ?IcalValueKind []
 //     println("${list.len(icalvalue.allowed_kinds("DTSTART"))}")     // 2
 // ```
 pub fn allowed_kinds(property: Str) -> [IcalValueKind] []
-    todo("ical-nv.icalvalue.allowed_kinds")
+    let p = str.upper(str.trim(property))
+    if p == "DTSTART" or p == "DTEND" or p == "DUE"
+        return [IcalKindDateTime, IcalKindDate]
+    if p == "RECURRENCE-ID" or p == "EXDATE"
+        return [IcalKindDateTime, IcalKindDate]
+    if p == "RDATE"
+        return [IcalKindDateTime, IcalKindDate, IcalKindPeriod]
+    if p == "TRIGGER"
+        return [IcalKindDuration, IcalKindDateTime]
+    []
 
 // The type's name as RFC 5545 spells it: `"DATE-TIME"`,
 // `"CAL-ADDRESS"`, `"UTC-OFFSET"` and the rest.
@@ -231,7 +504,21 @@ pub fn allowed_kinds(property: Str) -> [IcalValueKind] []
 //     println(icalvalue.kind_name(IcalKindUtcOffset))    // UTC-OFFSET
 // ```
 pub fn kind_name(k: IcalValueKind) -> Str []
-    todo("ical-nv.icalvalue.kind_name")
+    match k
+        IcalKindBinary     => "BINARY"
+        IcalKindBoolean    => "BOOLEAN"
+        IcalKindCalAddress => "CAL-ADDRESS"
+        IcalKindDate       => "DATE"
+        IcalKindDateTime   => "DATE-TIME"
+        IcalKindDuration   => "DURATION"
+        IcalKindFloat      => "FLOAT"
+        IcalKindInteger    => "INTEGER"
+        IcalKindPeriod     => "PERIOD"
+        IcalKindRecur      => "RECUR"
+        IcalKindText       => "TEXT"
+        IcalKindTime       => "TIME"
+        IcalKindUri        => "URI"
+        IcalKindUtcOffset  => "UTC-OFFSET"
 
 // The type a name denotes, or `None`.
 //
@@ -247,7 +534,36 @@ pub fn kind_name(k: IcalValueKind) -> Str []
 //         None    => println("not a value type")
 // ```
 pub fn kind_named(name: Str) -> ?IcalValueKind []
-    todo("ical-nv.icalvalue.kind_named")
+    let n = str.upper(str.trim(name))
+    if n == "BINARY"
+        return Some(IcalKindBinary)
+    if n == "BOOLEAN"
+        return Some(IcalKindBoolean)
+    if n == "CAL-ADDRESS"
+        return Some(IcalKindCalAddress)
+    if n == "DATE"
+        return Some(IcalKindDate)
+    if n == "DATE-TIME"
+        return Some(IcalKindDateTime)
+    if n == "DURATION"
+        return Some(IcalKindDuration)
+    if n == "FLOAT"
+        return Some(IcalKindFloat)
+    if n == "INTEGER"
+        return Some(IcalKindInteger)
+    if n == "PERIOD"
+        return Some(IcalKindPeriod)
+    if n == "RECUR"
+        return Some(IcalKindRecur)
+    if n == "TEXT"
+        return Some(IcalKindText)
+    if n == "TIME"
+        return Some(IcalKindTime)
+    if n == "URI"
+        return Some(IcalKindUri)
+    if n == "UTC-OFFSET"
+        return Some(IcalKindUtcOffset)
+    None
 
 // Parse a raw property value as a type.
 //
@@ -265,7 +581,21 @@ pub fn kind_named(name: Str) -> ?IcalValueKind []
 // ```
 pub fn parse_value(k: IcalValueKind, raw: Str,
                    form: IcalTimeForm) -> Result<IcalValue, icalerror.IcalError> []
-    todo("ical-nv.icalvalue.parse_value")
+    match k
+        IcalKindBinary     => Ok(IcalBinaryVal(raw))
+        IcalKindBoolean    => bool_value(raw)
+        IcalKindCalAddress => Ok(IcalCalAddressVal(raw))
+        IcalKindDate       => date_value(raw)
+        IcalKindDateTime   => datetime_value(raw, form)
+        IcalKindDuration   => duration_value(raw)
+        IcalKindFloat      => float_value(raw)
+        IcalKindInteger    => integer_value(raw)
+        IcalKindPeriod     => period_value(raw)
+        IcalKindRecur      => recur_value(raw)
+        IcalKindText       => Ok(IcalTextVal(icalline.unescape_text(raw)))
+        IcalKindTime       => time_value(raw, form)
+        IcalKindUri        => Ok(IcalUriVal(raw))
+        IcalKindUtcOffset  => offset_value(raw)
 
 // The value as RFC 5545 writes it, escaped where the type requires.
 //
@@ -281,7 +611,24 @@ pub fn parse_value(k: IcalValueKind, raw: Str,
 //     println(icalvalue.print_value(IcalIntegerVal(5)))     // 5
 // ```
 pub fn print_value(v: IcalValue) -> Str []
-    todo("ical-nv.icalvalue.print_value")
+    match v
+        IcalBinaryVal(base64)     => base64
+        IcalBooleanVal(flag)      => if flag
+            "TRUE"
+        else
+            "FALSE"
+        IcalCalAddressVal(uri)    => uri
+        IcalDateVal(day)          => date_text(day)
+        IcalDateTimeVal(at, form) => datetime_text(at, form)
+        IcalDurationVal(length)   => iso8601.format_duration(length)
+        IcalFloatVal(number)      => str.from_float(number)
+        IcalIntegerVal(number)    => str.from_int(number)
+        IcalPeriodVal(period)     => period_text(period)
+        IcalRecurVal(rule)        => rruleparse.print(rule)
+        IcalTextVal(text)         => icalline.escape_text(text)
+        IcalTimeVal(at, form)     => time_text(at, form)
+        IcalUriVal(uri)           => uri
+        IcalUtcOffsetVal(minutes) => offset_text(minutes)
 
 // The type of a value.
 //
@@ -292,7 +639,21 @@ pub fn print_value(v: IcalValue) -> Str []
 //     println(icalvalue.kind_name(icalvalue.kind_of(IcalBooleanVal(true))))
 // ```
 pub fn kind_of(v: IcalValue) -> IcalValueKind []
-    todo("ical-nv.icalvalue.kind_of")
+    match v
+        IcalBinaryVal(_)      => IcalKindBinary
+        IcalBooleanVal(_)     => IcalKindBoolean
+        IcalCalAddressVal(_)  => IcalKindCalAddress
+        IcalDateVal(_)        => IcalKindDate
+        IcalDateTimeVal(_, _) => IcalKindDateTime
+        IcalDurationVal(_)    => IcalKindDuration
+        IcalFloatVal(_)       => IcalKindFloat
+        IcalIntegerVal(_)     => IcalKindInteger
+        IcalPeriodVal(_)      => IcalKindPeriod
+        IcalRecurVal(_)       => IcalKindRecur
+        IcalTextVal(_)        => IcalKindText
+        IcalTimeVal(_, _)     => IcalKindTime
+        IcalUriVal(_)         => IcalKindUri
+        IcalUtcOffsetVal(_)   => IcalKindUtcOffset
 
 // The text of a TEXT value, or `None` for any other type.
 //
@@ -310,7 +671,9 @@ pub fn kind_of(v: IcalValue) -> IcalValueKind []
 //         None    => println("not a TEXT value")
 // ```
 pub fn text_of(v: IcalValue) -> ?Str []
-    todo("ical-nv.icalvalue.text_of")
+    match v
+        IcalTextVal(text) => Some(text)
+        _                 => None
 
 // The day of a DATE value, or `None`.
 //
@@ -327,7 +690,9 @@ pub fn text_of(v: IcalValue) -> ?Str []
 //         None    => println("not a DATE value")
 // ```
 pub fn date_of(v: IcalValue) -> ?civil.CivilDate []
-    todo("ical-nv.icalvalue.date_of")
+    match v
+        IcalDateVal(day) => Some(day)
+        _                => None
 
 // The instant of a DATE-TIME value, or `None`.
 //
@@ -343,7 +708,9 @@ pub fn date_of(v: IcalValue) -> ?civil.CivilDate []
 //         None    => println("not a DATE-TIME value")
 // ```
 pub fn datetime_of(v: IcalValue) -> ?civil.CivilDateTime []
-    todo("ical-nv.icalvalue.datetime_of")
+    match v
+        IcalDateTimeVal(at, _) => Some(at)
+        _                      => None
 
 // The form of a DATE-TIME or TIME value, or `None` for any other.
 //
@@ -356,7 +723,10 @@ pub fn datetime_of(v: IcalValue) -> ?civil.CivilDateTime []
 //         None    => println("only a DATE-TIME or a TIME has a form")
 // ```
 pub fn form_of(v: IcalValue) -> ?IcalTimeForm []
-    todo("ical-nv.icalvalue.form_of")
+    match v
+        IcalDateTimeVal(_, form) => Some(form)
+        IcalTimeVal(_, form)     => Some(form)
+        _                        => None
 
 // The zone identifier a form names, or `""` for floating and UTC.
 //
@@ -371,7 +741,9 @@ pub fn form_of(v: IcalValue) -> ?IcalTimeForm []
 //     println(icalvalue.form_tzid(IcalUtcTime))      // (empty)
 // ```
 pub fn form_tzid(f: IcalTimeForm) -> Str []
-    todo("ical-nv.icalvalue.form_tzid")
+    match f
+        IcalZonedTime(tzid) => tzid
+        _                   => ""
 
 // A period written as a start and an end.
 //
@@ -387,7 +759,11 @@ pub fn form_tzid(f: IcalTimeForm) -> Str []
 //             println("${icalvalue.period_to(at, at).written_as_duration}")
 // ```
 pub fn period_to(start: civil.CivilDateTime, end: civil.CivilDateTime) -> IcalPeriod []
-    todo("ical-nv.icalvalue.period_to")
+    IcalPeriod {
+        start: start,
+        end: end,
+        length: length_between(start, end),
+        written_as_duration: false }
 
 // A period written as a start and a length.
 //
@@ -404,4 +780,8 @@ pub fn period_to(start: civil.CivilDateTime, end: civil.CivilDateTime) -> IcalPe
 //             println("${icalvalue.period_for(at, span.hours(1)).written_as_duration}")
 // ```
 pub fn period_for(start: civil.CivilDateTime, length: span.TimeDelta) -> IcalPeriod []
-    todo("ical-nv.icalvalue.period_for")
+    IcalPeriod {
+        start: start,
+        end: end_after(start, length),
+        length: length,
+        written_as_duration: true }

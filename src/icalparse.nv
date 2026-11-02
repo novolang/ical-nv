@@ -33,8 +33,13 @@
 // stated here rather than found by a caller diffing two files, and a
 // caller that must reproduce the original keeps the original.
 
+use arith
+use civil
 use icalcomp
 use icalerror
+use icalline
+use icalvalue
+use span
 
 // What a read produced: the calendars, and everything the reader
 // complained about.
@@ -55,6 +60,209 @@ pub struct IcalRead
     // order it was met. Empty for a conformant file.
     complaints: [icalerror.IcalError]
 
+// ── The private helpers ──────────────────────────────────────────────
+
+// The physical line each logical line begins on, counted from one and
+// aligned with `icalline.unfold`'s answer.
+//
+// Both numbers are carried by a line fault because folding moves one
+// of them, and this is where the physical one comes from.
+fn physical_lines(stream: Str) -> [Int]
+    let raw = str.split(stream, "\n")
+    var count = list.len(raw)
+    if count > 0 and raw[count - 1] == ""
+        count -= 1
+    var out: [Int] = []
+    var open = false
+    for k in 0..count
+        let piece = raw[k]
+        let m = str.len(piece)
+        let line = if m > 0 and str.byte_at_or(piece, m - 1, 0) == '\r'
+            str.slice(piece, 0, m - 1)
+        else
+            piece
+        let b = str.byte_at_or(line, 0, 0)
+        // A continuation line belongs to the logical line already
+        // counted, so it adds no number of its own.
+        let cont = open and (b == ' ' or b == '\t')
+        open = true
+        if not cont
+            out = list.push(out, k + 1)
+    out
+
+// The form a property's value was written in: the zone its `TZID`
+// parameter names, or floating when it has none.
+fn value_form(l: icalline.IcalLine) -> icalvalue.IcalTimeForm
+    match icalline.param_value(l, "TZID")
+        Some(tzid) => IcalZonedTime(tzid)
+        None       => IcalFloatingTime
+
+// Whether a property's definition allows it to hold this type.
+fn contains_kind(kinds: [icalvalue.IcalValueKind], k: icalvalue.IcalValueKind) -> Bool
+    let want = icalvalue.kind_name(k)
+    for each in kinds
+        if icalvalue.kind_name(each) == want
+            return true
+    false
+
+// Whether the property's definition says it cannot hold this type. A
+// property nothing defines takes whatever the line declared.
+fn kind_not_allowed(prop: Str, k: icalvalue.IcalValueKind) -> Bool
+    let allowed = icalvalue.allowed_kinds(prop)
+    if list.len(allowed) == 0
+        return false
+    not contains_kind(allowed, k)
+
+// The types a property may take, as a message reads them.
+fn allowed_text(prop: Str) -> Str
+    var names: [Str] = []
+    for k in icalvalue.allowed_kinds(prop)
+        list.push(names, icalvalue.kind_name(k))
+    list.join(names, ", ")
+
+// A property as it prints: the canonical text of a value that parsed,
+// and the text it was written with when nothing typed it.
+fn value_text(p: icalcomp.IcalProperty) -> Str
+    if p.typed
+        return icalvalue.print_value(p.value)
+    if str.len(p.raw) > 0
+        return p.raw
+    icalvalue.print_value(p.value)
+
+// One property as a content line.
+fn printed_line(p: icalcomp.IcalProperty) -> Str
+    icalline.print_line(icalline.line(p.name, p.params, value_text(p)))
+
+// One component and everything inside it, as unfolded content lines.
+fn emitted(c: icalcomp.IcalComponent) -> [Str]
+    var out: [Str] = []
+    list.push(out, "BEGIN:${c.name}")
+    for p in c.properties
+        list.push(out, printed_line(p))
+    for child in c.children
+        for line in emitted(child)
+            list.push(out, line)
+    list.push(out, "END:${c.name}")
+    out
+
+// One content line as a property with a typed value, keeping the text
+// it was written with. The answer is the refusal when the text does
+// not parse as the kind the property takes.
+fn value_property(prop: Str, k: icalvalue.IcalValueKind, raw: Str, params: [icalline.IcalParam],
+                  form: icalvalue.IcalTimeForm) -> Result<icalcomp.IcalProperty, icalerror.IcalError> []
+    let v = icalvalue.parse_value(k, raw, form)!
+    Ok(IcalProperty { name: prop, params: params, value: v,
+                      raw: raw, typed: true })
+
+// One content line as a property: typed when its text parses as the
+// kind it takes, with the refusal beside it when it does not.
+fn typed_property(l: icalline.IcalLine) -> Result<icalcomp.IcalProperty, icalerror.IcalError> []
+    let prop = l.name
+    let raw = l.value
+    let params = l.params
+    let form = value_form(l)
+    match icalline.param_value(l, "VALUE")
+        Some(declared) =>
+            match icalvalue.kind_named(declared)
+                None    =>
+                    Err(IcalUnknownValueType(declared))
+                Some(k) =>
+                    if kind_not_allowed(prop, k)
+                        Err(IcalValueKindMismatch(prop, declared, allowed_text(prop)))
+                    else
+                        value_property(prop, k, raw, params, form)
+        None           =>
+            match icalvalue.default_kind(prop)
+                None    =>
+                    // Nothing defines what an `X-` property holds, so
+                    // its text is kept exactly as it was written.
+                    Ok(icalcomp.property_raw(prop, params, raw))
+                Some(k) =>
+                    value_property(prop, k, raw, params, form)
+
+// The properties RFC 5545 requires in a component.
+fn required_properties(name: Str) -> [Str]
+    if name == "VCALENDAR"
+        return ["PRODID", "VERSION"]
+    if name == "VEVENT" or name == "VTODO" or name == "VJOURNAL" or name == "VFREEBUSY"
+        return ["UID", "DTSTAMP"]
+    if name == "VALARM"
+        return ["ACTION", "TRIGGER"]
+    if name == "VTIMEZONE"
+        return ["TZID"]
+    if name == "STANDARD" or name == "DAYLIGHT"
+        return ["DTSTART", "TZOFFSETFROM", "TZOFFSETTO"]
+    []
+
+// Whether the component holds a property of that name.
+fn has_property(c: icalcomp.IcalComponent, name: Str) -> Bool
+    list.len(icalcomp.properties_named(c, name)) > 0
+
+// A value as an instant: a DATE becomes midnight of its day.
+fn instant_of_value(v: icalvalue.IcalValue) -> ?civil.CivilDateTime
+    match icalvalue.datetime_of(v)
+        Some(at) => Some(at)
+        None     =>
+            match icalvalue.date_of(v)
+                Some(d) => Some(civil.datetime(d, civil.midnight()))
+                None    => None
+
+// The instant a property names, or `None` when it holds no date.
+fn instant_of(c: icalcomp.IcalComponent, name: Str) -> ?civil.CivilDateTime
+    match icalcomp.property_named(c, name)
+        None    => None
+        Some(p) =>
+            let v = icalcomp.value_of(p)
+            instant_of_value(v)
+
+// Whether `a` is earlier than `b`.
+fn before(a: civil.CivilDateTime, b: civil.CivilDateTime) -> Bool
+    match arith.between(a, b)
+        Ok(d)  => span.as_seconds(d) < 0
+        // cov: skip — arith.between answers for every pair of representable instants, so its overflow arm is unreachable here
+        Err(_) => false
+
+// Whether the component's own end is before its start: a negative
+// `DURATION`, or a `DTEND` earlier than the `DTSTART`.
+//
+// A component carrying both a `DTEND` and a `DURATION` is left to
+// `IcalBothEndAndDuration` rather than complained about twice.
+fn ends_before_start(c: icalcomp.IcalComponent) -> Bool
+    if has_property(c, "DTEND") and has_property(c, "DURATION")
+        return false
+    match icalcomp.property_named(c, "DURATION")
+        Some(p) =>
+            match icalcomp.value_of(p)
+                IcalDurationVal(length) => span.as_seconds(length) < 0
+                _                       => false
+        None    =>
+            match instant_of(c, "DTSTART")
+                None        => false
+                Some(start) =>
+                    match instant_of(c, "DTEND")
+                        None         => false
+                        Some(finish) =>
+                            before(finish, start)
+
+// Everything wrong with a component and the components inside it.
+fn complaints_of(c: icalcomp.IcalComponent) -> [icalerror.IcalError]
+    var out: [icalerror.IcalError] = []
+    for want in required_properties(c.name)
+        if not has_property(c, want)
+            list.push(out, IcalMissingRequiredProperty(c.name, want))
+    if c.name == "VCALENDAR"
+        let version = icalcomp.text_property(c, "VERSION")
+        if str.len(version) > 0 and version != "2.0"
+            list.push(out, IcalUnsupportedVersion(version))
+    if has_property(c, "DTEND") and has_property(c, "DURATION")
+        list.push(out, IcalBothEndAndDuration(c.name))
+    if ends_before_start(c)
+        list.push(out, IcalEndBeforeStart(c.name))
+    for child in c.children
+        for e in complaints_of(child)
+            list.push(out, e)
+    out
+
 // Read a stream, keeping what can be kept.
 //
 // `Err` only for a fault that stops the parse: a content line with no
@@ -71,7 +279,77 @@ pub struct IcalRead
 //         Ok(r)  => println("${list.len(r.complaints)}")
 // ```
 pub fn parse(stream: Str) -> Result<IcalRead, icalerror.IcalError> []
-    todo("ical-nv.icalparse.parse")
+    let lines = icalline.unfold(stream)
+    let numbers = physical_lines(stream)
+    var tops: [icalcomp.IcalComponent] = []
+    var stack: [icalcomp.IcalComponent] = []
+    var depth = 0
+    var complaints: [icalerror.IcalError] = []
+    for i in 0..list.len(lines)
+        let text = lines[i]
+        let logical_no = i + 1
+        let physical_no = numbers[i]
+        match icalline.parse_line(text)
+            Err(IcalMalformedLine(_, _, why)) =>
+                return Err(IcalMalformedLine(logical_no, physical_no, why))
+            Err(IcalUnterminatedParam(_, _))  =>
+                return Err(IcalUnterminatedParam(logical_no, physical_no))
+            Err(other)                        =>
+                // cov: skip — icalline.parse_line refuses with only a malformed line or an unterminated parameter, both taken above
+                return Err(other)
+            Ok(l)                             =>
+                if l.name == "BEGIN"
+                    // RFC 5545 nests four levels at most; the bound keeps
+                    // the recursive walks over the tree off the stack.
+                    if depth >= 32
+                        return Err(IcalMalformedLine(logical_no, physical_no,
+                                                     "components nested deeper than 32 levels"))
+                    let begun = icalcomp.component(l.value)
+                    // The list is a buffer for the open components and
+                    // only its first `depth` entries mean anything.
+                    if depth < list.len(stack)
+                        stack[depth] = begun
+                    else
+                        list.push(stack, begun)
+                    depth += 1
+                elif l.name == "END"
+                    let want = str.upper(l.value)
+                    if depth == 0
+                        return Err(IcalUnbalancedComponent("BEGIN", want))
+                    depth -= 1
+                    let finished = stack[depth]
+                    if finished.name != want
+                        return Err(IcalUnbalancedComponent(finished.name, want))
+                    if depth > 0
+                        stack[depth - 1] = icalcomp.with_child(stack[depth - 1], finished)
+                    else
+                        list.push(tops, finished)
+                else
+                    if depth == 0
+                        return Err(IcalMalformedLine(logical_no, physical_no,
+                                                     "a property outside any component"))
+                    match typed_property(l)
+                        Ok(p)  =>
+                            stack[depth - 1] = icalcomp.with_property(stack[depth - 1], p)
+                        Err(e) =>
+                            list.push(complaints, e)
+                            stack[depth - 1] = icalcomp.with_property(
+                                stack[depth - 1],
+                                icalcomp.property_raw(l.name, l.params, l.value))
+    if depth > 0
+        let open = stack[depth - 1]
+        return Err(IcalUnbalancedComponent(open.name, "stream that ends"))
+    var calendars: [icalcomp.IcalComponent] = []
+    for c in tops
+        if c.name == "VCALENDAR"
+            list.push(calendars, c)
+        else
+            // Not an iCalendar object at all, but its events are read
+            // and its faults are worth reporting beside them.
+            list.push(complaints, IcalMissingRequiredProperty(c.name, "VCALENDAR"))
+        for e in check(c)
+            list.push(complaints, e)
+    Ok(IcalRead { calendars: calendars, complaints: complaints })
 
 // Read a stream, refusing anything non-conformant.
 //
@@ -88,7 +366,11 @@ pub fn parse(stream: Str) -> Result<IcalRead, icalerror.IcalError> []
 //         Err(_) => println("that calendar has no PRODID and no VERSION")
 // ```
 pub fn parse_strict(stream: Str) -> Result<[icalcomp.IcalComponent], icalerror.IcalError> []
-    todo("ical-nv.icalparse.parse_strict")
+    let r = parse(stream)!
+    if list.len(r.complaints) > 0
+        let first = r.complaints[0]
+        return Err(first)
+    Ok(r.calendars[:])
 
 // Print a calendar, folded.
 //
@@ -106,7 +388,10 @@ pub fn parse_strict(stream: Str) -> Result<[icalcomp.IcalComponent], icalerror.I
 //     println("${str.len(icalparse.print(c, icalline.fold_width()))}")
 // ```
 pub fn print(calendar: icalcomp.IcalComponent, fold_at: Int) -> Str []
-    todo("ical-nv.icalparse.print")
+    var folded: [Str] = []
+    for line in emitted(calendar)
+        list.push(folded, icalline.fold(line, fold_at))
+    "${list.join(folded, "\r\n")}\r\n"
 
 // Every complaint a strict read would make about a component tree.
 //
@@ -123,7 +408,7 @@ pub fn print(calendar: icalcomp.IcalComponent, fold_at: Int) -> Str []
 //     println("${list.len(icalparse.check(icalcomp.component("VCALENDAR")))}")
 // ```
 pub fn check(calendar: icalcomp.IcalComponent) -> [icalerror.IcalError] []
-    todo("ical-nv.icalparse.check")
+    complaints_of(calendar)
 
 // The `PRODID` of a calendar, or `""`.
 //
@@ -139,7 +424,7 @@ pub fn check(calendar: icalcomp.IcalComponent) -> [icalerror.IcalError] []
 //     println(icalparse.prodid_of(icalcomp.component("VCALENDAR")))
 // ```
 pub fn prodid_of(calendar: icalcomp.IcalComponent) -> Str []
-    todo("ical-nv.icalparse.prodid_of")
+    icalcomp.text_property(calendar, "PRODID")
 
 // The `VERSION` of a calendar, or `""`.
 //
@@ -155,7 +440,7 @@ pub fn prodid_of(calendar: icalcomp.IcalComponent) -> Str []
 //     println(icalparse.version_of(icalcomp.component("VCALENDAR")))
 // ```
 pub fn version_of(calendar: icalcomp.IcalComponent) -> Str []
-    todo("ical-nv.icalparse.version_of")
+    icalcomp.text_property(calendar, "VERSION")
 
 // An empty `VCALENDAR` carrying a `PRODID` and `VERSION:2.0`.
 //
@@ -172,4 +457,9 @@ pub fn version_of(calendar: icalcomp.IcalComponent) -> Str []
 //     println(icalparse.version_of(c))       // 2.0
 // ```
 pub fn calendar(prodid: Str) -> icalcomp.IcalComponent []
-    todo("ical-nv.icalparse.calendar")
+    let empty = icalcomp.component("VCALENDAR")
+    var out = icalcomp.with_property(
+                  empty, icalcomp.property("PRODID", [], IcalTextVal(prodid)))
+    out = icalcomp.with_property(
+              out, icalcomp.property("VERSION", [], IcalTextVal("2.0")))
+    out
