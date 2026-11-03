@@ -18,7 +18,7 @@ category    = "time"
 tags        = ["icalendar", "ics", "rfc-5545", "calendar", "vevent", "vtimezone", "time"]
 repository  = "https://github.com/novolang/ical-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.20.2"
+novo        = ">= 0.23.0"
 
 [docs.pages]
 "README.md" = "The RFC 5545 iCalendar object model, both ways"
